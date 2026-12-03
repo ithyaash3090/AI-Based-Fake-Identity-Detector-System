@@ -1,4 +1,4 @@
-# 🛡️ AI-Based Fake Identity Detector System (DocGuard AI)
+# AI-Based Fake Identity Detector System (DocGuard AI)
 
 An enterprise-grade, fully offline passport verification and identity authentication suite designed for high-security border control and document verification pipelines. 
 
