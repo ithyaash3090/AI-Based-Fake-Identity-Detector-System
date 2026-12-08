@@ -4,6 +4,13 @@ Project: Passport and Identity Document Verification System
 Repository Owner: Ithyaash (`@ithyaash3090`)
 Collaborator: Aswanth Jain (`@aswanthjainc`)
 
+## Workflow Rules (All Phases & Weeks)
+
+- **Offline Architecture**: Local FastAPI + Streamlit only; no external/cloud APIs or API keys.
+- **PR-Only Merges**: Direct pushes or direct merges to `main` are not allowed for any issue.
+- **Review Requirement**: Every issue must be submitted as a Pull Request (PR) from a feature branch and reviewed by `@ithyaash3090` before merging into `main`.
+- **Weekly Cadence**: Issues are opened week by week (Week 1, Week 2, etc.) rather than all at once.
+
 ---
 
 ## Phase 1: Core MRZ Extraction and ICAO 9303 Validation (Weeks 1 - 2)

@@ -77,6 +77,13 @@ Open `http://localhost:8501` in your browser.
 pytest -v
 ```
 
+## Branch and Pull Request Workflow
+
+- All models and services run **100% locally and offline** (local FastAPI + Streamlit, no external APIs or API keys).
+- **No direct pushes or direct merges to `main` are allowed.**
+- Every issue (Week 1 and all upcoming weeks) must be implemented in a separate branch and submitted as a **Pull Request (PR)** targeting `main`.
+- Every PR must be reviewed and approved by the Repository Owner (**Ithyaash**, `@ithyaash3090`) before being merged into `main`.
+
 ## Development Roadmap
 
 Work is organized into five phases spanning 10 weeks, tracked via GitHub Milestones and Issues. See [ROADMAP.md](ROADMAP.md) for the full breakdown.
