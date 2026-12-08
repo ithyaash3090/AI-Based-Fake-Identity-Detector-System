@@ -1,6 +1,8 @@
 streamlit>=1.28.0
 fastapi>=0.104.0
 uvicorn>=0.24.0
+python-multipart>=0.0.6
+pytesseract>=0.3.10
 opencv-python>=4.8.0
 opencv-contrib-python>=4.8.0
 deepface>=0.0.79
@@ -8,3 +10,5 @@ pillow>=10.0.0
 numpy>=1.24.0
 requests>=2.31.0
 tf-keras>=2.15.0
+pytest>=8.0.0
+httpx>=0.27.0

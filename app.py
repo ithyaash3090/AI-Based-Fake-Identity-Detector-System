@@ -1,115 +1,154 @@
-import streamlit as st
+import os
+
 import cv2
 import numpy as np
 import requests
-from PIL import Image
+import streamlit as st
 from deepface import DeepFace
+from PIL import Image
 
 st.set_page_config(
-    page_title="DocGuard AI - Offline Verification Suite",
-    page_icon="🛡️",
-    layout="wide"
+    page_title="Document Verification Dashboard",
+    layout="wide",
 )
 
-st.title("🛡️ DocGuard AI: Passport Verification & ArcFace Matching")
+st.title("Passport and Identity Document Verification")
+st.markdown("MRZ passport validation, non-MRZ document checks, ELA tampering analysis, and face matching.")
 st.markdown("---")
 
-# Backend API Endpoint
-API_URL = "http://127.0.0.1:8000/api/v1/verify-mrz"
+API_BASE_URL = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000")
+
+doc_mode = st.radio(
+    "Document Type",
+    options=["Passport (MRZ)", "Non-MRZ Document"],
+    horizontal=True,
+)
 
 col1, col2 = st.columns(2)
 
 with col1:
-    st.subheader("📄 Step 1: Upload Passport Scan")
-    uploaded_passport = st.file_uploader("Choose Passport Image (JPG/PNG)", type=["jpg", "jpeg", "png"])
-    
-    if uploaded_passport:
-        passport_image = Image.open(uploaded_passport)
-        st.image(passport_image, caption="Uploaded Passport Document", width="stretch")
+    st.subheader("Step 1: Upload Document Image")
+    uploaded_doc = st.file_uploader(
+        "Choose Document Image (JPG/PNG)",
+        type=["jpg", "jpeg", "png"],
+    )
+
+    if uploaded_doc:
+        doc_image = Image.open(uploaded_doc)
+        st.image(doc_image, caption="Uploaded Document", use_container_width=True)
 
 with col2:
-    st.subheader("📸 Step 2: Live Traveler Face Capture")
-    enable_camera = st.checkbox("Enable Local Webcam")
-    camera_image = None
-    
-    if enable_camera:
-        camera_image = st.camera_input("Capture Live Photo")
+    st.subheader("Step 2: Face Comparison (Optional)")
+    face_source = st.radio(
+        "Reference Face Source",
+        options=["None", "Webcam", "Upload Photo"],
+        horizontal=True,
+    )
+    comparison_bytes = None
+
+    if face_source == "Webcam":
+        camera_image = st.camera_input("Capture Photo")
+        if camera_image:
+            comparison_bytes = camera_image.getvalue()
+    elif face_source == "Upload Photo":
+        uploaded_face = st.file_uploader(
+            "Choose Reference Face Image (JPG/PNG)",
+            type=["jpg", "jpeg", "png"],
+            key="face_uploader",
+        )
+        if uploaded_face:
+            face_img = Image.open(uploaded_face)
+            st.image(face_img, caption="Reference Face", use_container_width=True)
+            uploaded_face.seek(0)
+            comparison_bytes = uploaded_face.read()
 
 st.markdown("---")
 
-if st.button("🚀 Run Full Verification Routine"):
-    if not uploaded_passport:
-        st.error("Please upload a passport image to proceed.")
+if st.button("Run Verification"):
+    if not uploaded_doc:
+        st.error("Please upload a document image to proceed.")
     else:
-        with st.spinner("Analyzing MRZ Checksums, ELA Image Compression, and ArcFace Embeddings..."):
-            
-            # 1. Reset buffer pointer and read original file bytes
-            uploaded_passport.seek(0)
-            raw_pass_bytes = uploaded_passport.read()
-            
-            # 2. Post file to local FastAPI backend
-            files = {"file": (uploaded_passport.name, raw_pass_bytes, uploaded_passport.type)}
+        endpoint = (
+            f"{API_BASE_URL}/api/v1/verify-mrz"
+            if doc_mode == "Passport (MRZ)"
+            else f"{API_BASE_URL}/api/v1/verify-non-mrz"
+        )
+
+        with st.spinner("Running document checks..."):
+            uploaded_doc.seek(0)
+            raw_doc_bytes = uploaded_doc.read()
+            files = {"file": (uploaded_doc.name, raw_doc_bytes, uploaded_doc.type)}
+
             try:
-                response = requests.post(API_URL, files=files)
+                response = requests.post(endpoint, files=files, timeout=30)
+                if response.status_code >= 400:
+                    detail = response.json().get("detail", response.text)
+                    st.error(f"API Error ({response.status_code}): {detail}")
+                    st.stop()
                 api_result = response.json()
-            except Exception as e:
-                st.error(f"Cannot connect to FastAPI server at {API_URL}. Make sure 'uvicorn main:app' is running.")
+            except requests.exceptions.RequestException:
+                st.error(
+                    f"Cannot connect to API server at {API_BASE_URL}. "
+                    "Start the backend with: uvicorn main:app --reload"
+                )
                 st.stop()
-                
-            # 3. Render Verification Metrics
-            st.subheader("📊 Forensic Analysis Report")
+
+            st.subheader("Verification Results")
             m1, m2, m3 = st.columns(3)
-            
-            ela_info = api_result.get("ela_image_forensics") or api_result.get("ela_forensics", {})
+
+            ela_info = api_result.get("ela_image_forensics", {})
             ela_status = ela_info.get("ela_status", "N/A")
-            mrz_status = api_result.get("mrz_validation_results", {}).get("mrz_checksum_status", "EXTRACTION FAILED")
+            quality_status = api_result.get("image_quality", {}).get("quality_status", "N/A")
             overall = api_result.get("overall_document_integrity", "FAILED")
-            
-            m1.metric("MRZ Data Checksum", mrz_status)
-            m2.metric("ELA Forgery Check", ela_status)
-            m3.metric("Final Document Verdict", overall)
-            
-            with st.expander("🔍 View Detailed JSON Payload"):
+
+            if doc_mode == "Passport (MRZ)":
+                mrz_status = api_result.get("mrz_validation_results", {}).get(
+                    "mrz_checksum_status", "EXTRACTION FAILED"
+                )
+                m1.metric("MRZ Checksum", mrz_status)
+            else:
+                line_count = api_result.get("extracted_fields", {}).get("line_count", 0)
+                m1.metric("OCR Lines Extracted", line_count)
+
+            m2.metric("ELA Compression Check", ela_status)
+            m3.metric("Overall Status", f"{overall} (Quality: {quality_status})")
+
+            if api_result.get("extracted_fields"):
+                st.subheader("Extracted Fields")
+                st.json(api_result["extracted_fields"])
+
+            with st.expander("View Full JSON Response"):
                 st.json(api_result)
-                
-            # 4. Strict ArcFace 1:1 Facial Matching
-            # 4. Strict ArcFace 1:1 Facial Matching
-            if camera_image:
+
+            if comparison_bytes:
                 st.markdown("---")
-                st.subheader("👤 ArcFace 1:1 Facial Matching Result")
-                
-                cam_bytes = camera_image.getvalue()
-                
-                # Decode BGR images from byte buffers
-                pass_bgr = cv2.imdecode(np.frombuffer(raw_pass_bytes, np.uint8), cv2.IMREAD_COLOR)
-                cam_bgr = cv2.imdecode(np.frombuffer(cam_bytes, np.uint8), cv2.IMREAD_COLOR)
-                
-                if pass_bgr is None or cam_bgr is None:
-                    st.error("Error decoding uploaded images. Please re-upload clean JPG/PNG files.")
+                st.subheader("Face Comparison Result (ArcFace)")
+
+                doc_bgr = cv2.imdecode(np.frombuffer(raw_doc_bytes, np.uint8), cv2.IMREAD_COLOR)
+                cam_bgr = cv2.imdecode(np.frombuffer(comparison_bytes, np.uint8), cv2.IMREAD_COLOR)
+
+                if doc_bgr is None or cam_bgr is None:
+                    st.error("Could not decode one of the images. Please upload valid JPG or PNG files.")
                 else:
-                    # Convert BGR (OpenCV) to RGB (DeepFace expected format)
-                    pass_rgb = cv2.cvtColor(pass_bgr, cv2.COLOR_BGR2RGB)
+                    doc_rgb = cv2.cvtColor(doc_bgr, cv2.COLOR_BGR2RGB)
                     cam_rgb = cv2.cvtColor(cam_bgr, cv2.COLOR_BGR2RGB)
-                    
+
                     try:
-                        # ArcFace matching using 'skip' detector to bypass OpenCV DNN/Cascade dependencies
                         face_verify = DeepFace.verify(
-                            img1_path=pass_rgb,
+                            img1_path=doc_rgb,
                             img2_path=cam_rgb,
                             model_name="ArcFace",
-                            detector_backend="skip",
+                            detector_backend="opencv",
                             enforce_detection=False,
-                            distance_metric="cosine"
+                            distance_metric="cosine",
                         )
-                        
+
                         is_matched = face_verify.get("verified", False)
                         distance = round(float(face_verify.get("distance", 1.0)), 4)
-                        
-                        # Strict Cosine Distance Cutoff (< 0.68 indicates a true match)
+
                         if is_matched and distance < 0.65:
-                            st.success(f"✅ FACE MATCH CONFIRMED (ArcFace Distance Score: {distance})")
+                            st.success(f"Face match confirmed (cosine distance: {distance})")
                         else:
-                            st.error(f"❌ FACE MISMATCH DETECTED (ArcFace Distance Score: {distance})")
-                            
-                    except Exception as e:
-                        st.error(f"Facial Matching Engine Error: {str(e)}")
+                            st.error(f"Face mismatch (cosine distance: {distance})")
+                    except Exception as exc:
+                        st.error(f"Face matching error: {exc}")

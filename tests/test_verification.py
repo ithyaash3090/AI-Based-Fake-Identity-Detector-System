@@ -1,0 +1,120 @@
+import io
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+from fastapi.testclient import TestClient
+from PIL import Image
+
+import main
+
+client = TestClient(main.app)
+
+
+def _make_png_bytes(width: int = 800, height: int = 600) -> bytes:
+    img = np.ones((height, width, 3), dtype=np.uint8) * 255
+    cv2.putText(img, "TEST DOCUMENT", (50, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 2)
+    pil_img = Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_health_endpoint():
+    response = client.get("/health")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "ok"
+    assert "opencv_version" in data
+    assert "tesseract_available" in data
+
+
+def test_icao_check_digit_and_td3_parsing():
+    line1 = "P<INDDEMO<<NAME<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<"
+    line2 = "J1234567<9IND9001011M3001019<<<<<<<<<<<<<<02"
+    parsed = main.parse_td3_mrz([line1, line2])
+
+    assert parsed["mrz_passed"] is True
+    assert parsed["mrz_validation_results"]["mrz_checksum_status"] == "VALID"
+    fields = parsed["extracted_fields"]
+    assert fields["document_type"] == "P"
+    assert fields["issuing_country"] == "IND"
+    assert fields["surname"] == "DEMO"
+    assert fields["given_names"] == "NAME"
+    assert fields["document_number"] == "J1234567"
+    assert fields["nationality"] == "IND"
+    assert fields["date_of_birth"] == "900101"
+    assert fields["sex"] == "M"
+    assert fields["expiration_date"] == "300101"
+
+
+def test_fix_mrz_digits():
+    assert main.fix_mrz_digits("O1LZSB") == "011258"
+
+
+def test_ela_returns_expected_keys():
+    png_bytes = _make_png_bytes()
+    ela = main.analyze_error_level(png_bytes)
+    assert "mean_error_score" in ela
+    assert "max_error_score" in ela
+    assert "variance_score" in ela
+    assert isinstance(ela["ela_tamper_detected"], bool)
+    assert ela["ela_status"] in ("NORMAL", "POSSIBLE ALTERATION")
+
+
+def test_extract_non_mrz_fields():
+    sample_text = "NATIONAL IDENTITY CARD\nID NUMBER: ID98765432\nDOB: 01/01/1990\nEXPIRY: 01/01/2030"
+    extracted = main.extract_non_mrz_fields(sample_text)
+    assert extracted["line_count"] == 4
+    assert "01/01/1990" in extracted["dates_found"]
+    assert "01/01/2030" in extracted["dates_found"]
+    assert "ID98765432" in extracted["candidate_id_numbers"]
+
+
+def test_verify_mrz_endpoint_with_mocked_ocr():
+    png_bytes = _make_png_bytes(1200, 800)
+    mock_ocr = (
+        "P<INDDEMO<<NAME<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<\n"
+        "J1234567<9IND9001011M3001019<<<<<<<<<<<<<<02\n"
+    )
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string", return_value=mock_ocr
+    ):
+        response = client.post(
+            "/api/v1/verify-mrz",
+            files={"file": ("passport.png", png_bytes, "image/png")},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["success"] is True
+    assert body["document_mode"] == "mrz"
+    assert body["mrz_validation_results"]["mrz_checksum_status"] == "VALID"
+    assert body["overall_document_integrity"] == "PASS"
+
+
+def test_verify_non_mrz_endpoint_with_mocked_ocr():
+    png_bytes = _make_png_bytes(1000, 700)
+    mock_ocr = "NATIONAL IDENTITY CARD\nID NUMBER: ID98765432\nDOB: 01/01/1990"
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string", return_value=mock_ocr
+    ):
+        response = client.post(
+            "/api/v1/verify-non-mrz",
+            files={"file": ("id_card.png", png_bytes, "image/png")},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["success"] is True
+    assert body["document_mode"] == "non_mrz"
+    assert "ID98765432" in body["extracted_fields"]["candidate_id_numbers"]
+    assert body["overall_document_integrity"] == "PASS"
+
+
+def test_invalid_image_returns_400():
+    response = client.post(
+        "/api/v1/verify-mrz",
+        files={"file": ("bad.png", b"not-an-image", "image/png")},
+    )
+    assert response.status_code == 400

@@ -1,63 +1,82 @@
-# AI-Based Fake Identity Detector System (DocGuard AI)
+# Passport and Identity Document Verification System
 
-An enterprise-grade, fully offline passport verification and identity authentication suite designed for high-security border control and document verification pipelines. 
+A local verification tool for checking passports (MRZ) and non-MRZ identity documents (national ID cards, driver licenses, and visas). It combines OCR-based field extraction, ICAO 9303 check-digit validation, Error Level Analysis (ELA) for image tampering checks, and optional 1:1 face comparison using ArcFace.
 
-The system combines Machine Readable Zone (MRZ) structural parsing, Error Level Analysis (ELA) image forensics, and ArcFace 1:1 facial biometric matching into a local interactive dashboard backed by an API engine.
+## Team
 
----
+- **Ithyaash** (`@ithyaash3090`) - Repository Owner
+- **Aswanth Jain** (`@aswanthjainc`) - Collaborator
 
-## 🚀 Key Features
+## Current Features
 
-* **MRZ Checksum & Parsing**: Extracts document details and validates structural integrity using Modulus 10 check digits.
-* **Error Level Analysis (ELA) Forensics**: Detects digital image tampering, photo swapping, and text edits by analyzing compression artifacts.
-* **ArcFace 1:1 Biometric Facial Matching**: Extracts 512-dimensional facial embeddings to perform strict cosine-similarity matching between the passport photo and a live webcam feed.
-* **Offline Audit Logging**: Writes all verification checks, timestamps, and integrity metrics to a local SQLite database for compliance and auditing.
-* **Fully Offline Architecture**: Runs entirely on local hardware without sending sensitive personal data to external cloud APIs.
+- **MRZ Passport Verification (`POST /api/v1/verify-mrz`)**:
+  - Extracts TD3 passport MRZ lines using Tesseract OCR.
+  - Parses document type, issuing country, surname, given names, document number, nationality, date of birth, sex, and expiration date.
+  - Validates ICAO 9303 Modulus 10 check digits (document number, DOB, expiry, personal number, and composite check digit).
+- **Non-MRZ Document Verification (`POST /api/v1/verify-non-mrz`)**:
+  - Runs general OCR text extraction on non-MRZ documents.
+  - Extracts candidate document numbers, dates, and text lines.
+- **Image Quality and Tampering Checks**:
+  - Evaluates image resolution and sharpness (Laplacian variance).
+  - Runs Error Level Analysis (ELA) to flag localized JPEG compression anomalies.
+- **Face Comparison (Optional)**:
+  - Compares the document photo against a webcam capture or uploaded reference photo using DeepFace (ArcFace, cosine distance).
+- **Dashboard (`app.py`)**:
+  - Streamlit interface to switch between MRZ and Non-MRZ modes, upload documents, optionally run face comparison, and inspect extracted fields.
 
----
+## Project Structure
 
-## 🛠️ Tech Stack
+```text
+.
+├── app.py                  # Streamlit frontend
+├── main.py                 # FastAPI backend (MRZ, Non-MRZ, ELA, quality checks)
+├── create_sample.py        # Generates synthetic MRZ and non-MRZ test images
+├── requirements.txt        # Python dependencies
+├── ROADMAP.md              # Multi-phase, week-by-week development plan
+└── tests/
+    └── test_verification.py
+```
 
-* **Frontend**: Streamlit
-* **Backend API**: FastAPI, Uvicorn
-* **Computer Vision & AI**: DeepFace (ArcFace Model), OpenCV, Pillow, NumPy
-* **Database**: SQLite
-* **Language**: Python 3.10+
+## Setup and Installation
 
----
+### Prerequisites
 
-## ⚙️ Installation & Setup
+1. Python 3.10 or newer.
+2. Tesseract OCR installed on your system:
+   - **Windows**: Install from UB Mannheim Tesseract builds and ensure `tesseract.exe` is in `PATH` or `C:\Program Files\Tesseract-OCR\tesseract.exe` (or set `TESSERACT_CMD`).
+   - **Linux (Debian/Ubuntu)**: `sudo apt install tesseract-ocr`
+   - **macOS**: `brew install tesseract`
 
-### 1. Activate Virtual Environment
+### Install Dependencies
+
 ```powershell
+python -m venv venv
 .\venv\Scripts\Activate.ps1
-```
-
-### 2. Install dependencies
-```Bash
-
 pip install -r requirements.txt
-pip install opencv-contrib-python
 ```
-### 🚦 How to Run
-Launch the backend API and frontend interface in separate terminal windows:
 
-Terminal 1 : Launch the API Backend
-```Bash
+## Running the Application
+
+Start the FastAPI backend and Streamlit frontend in two separate terminals:
+
+Terminal 1 (Backend):
+```powershell
 uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
-Terminal 2 : Launch The Frontend App
-```Bash
+
+Terminal 2 (Frontend):
+```powershell
 streamlit run app.py
 ```
 
-Usage Workflow
-Open http://localhost:8501 in your browser.
+Open `http://localhost:8501` in your browser.
 
-Step 1: Upload a passport document scan (.jpg or .png).
+## Running Tests
 
-Step 2: Enable the local webcam and capture a live photograph of the traveler.
+```powershell
+pytest -v
+```
 
-Click 🚀 Run Full Verification Routine.
+## Development Roadmap
 
-Review the generated Forensic Analysis Report and ArcFace 1:1 Biometric Match verdict.
+Work is organized into five phases spanning 10 weeks, tracked via GitHub Milestones and Issues. See [ROADMAP.md](ROADMAP.md) for the full breakdown.
