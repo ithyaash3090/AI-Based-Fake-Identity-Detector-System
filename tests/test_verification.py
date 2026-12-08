@@ -1,10 +1,14 @@
 import io
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import cv2
 import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import main
 
