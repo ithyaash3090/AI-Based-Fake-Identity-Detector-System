@@ -10,6 +10,41 @@ import pytesseract
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from PIL import Image, ImageChops, ImageEnhance
 
+# Tuned Tesseract OCR defaults for ICAO 9303 MRZ recognition (Issue #16):
+# PSM 6 assumes a uniform block of text (2-3 MRZ lines) with OEM 3 LSTM+Legacy.
+OCR_TARGET_MIN_WIDTH = 1200
+MRZ_OCR_CONFIG = (
+    r"--psm 6 --oem 3 "
+    r"-c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<"
+)
+NON_MRZ_OCR_CONFIG = r"--psm 6 --oem 3"
+
+# Calibrated image quality thresholds (Issue #22)
+MIN_DOC_WIDTH = 600
+MIN_DOC_HEIGHT = 380
+BLUR_VARIANCE_THRESHOLD = 45.0
+
+DIGIT_CONFUSION_MAP = {
+    "O": "0",
+    "Q": "0",
+    "D": "0",
+    "I": "1",
+    "L": "1",
+    "Z": "2",
+    "S": "5",
+    "G": "6",
+    "B": "8",
+}
+
+ALPHA_CONFUSION_MAP = {
+    "0": "O",
+    "1": "I",
+    "2": "Z",
+    "5": "S",
+    "6": "G",
+    "8": "B",
+}
+
 
 def configure_tesseract() -> Optional[str]:
     """Locate the Tesseract OCR executable from env, PATH, or default Windows paths."""
@@ -71,18 +106,104 @@ def calculate_icao_check_digit(mrz_string: str) -> int:
 
 
 def fix_mrz_digits(text: str) -> str:
-    """Fix common OCR letter-to-digit misreads in numeric MRZ fields."""
-    mapping = {
-        "O": "0",
-        "Q": "0",
-        "D": "0",
-        "I": "1",
-        "L": "1",
-        "Z": "2",
-        "S": "5",
-        "B": "8",
-    }
-    return "".join(mapping.get(c, c) for c in text)
+    """Fix common OCR letter-to-digit misreads in numeric-only MRZ fields."""
+    return "".join(DIGIT_CONFUSION_MAP.get(c, c) for c in text.upper())
+
+
+def fix_mrz_alpha(text: str) -> str:
+    """Fix common OCR digit-to-letter misreads in alphabetic-only MRZ fields."""
+    return "".join(ALPHA_CONFUSION_MAP.get(c, c) for c in text.upper())
+
+
+def _normalize_sex_marker(raw_sex: str) -> str:
+    cleaned = fix_mrz_alpha(raw_sex)
+    if cleaned in ("M", "F"):
+        return cleaned
+    return "Unspecified"
+
+
+def locate_and_deskew_mrz_roi(image: np.ndarray) -> tuple[np.ndarray, bool, float]:
+    """Locate the MRZ strip using morphological operations and deskew it if tilted."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    if w < OCR_TARGET_MIN_WIDTH:
+        scale = OCR_TARGET_MIN_WIDTH / w
+        gray = cv2.resize(gray, (OCR_TARGET_MIN_WIDTH, int(h * scale)))
+        h, w = gray.shape
+
+    rect_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (35, 9))
+    band_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 35))
+
+    blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+    blackhat = cv2.morphologyEx(blurred, cv2.MORPH_BLACKHAT, rect_kernel)
+
+    grad_x = cv2.Sobel(blackhat, ddepth=cv2.CV_32F, dx=1, dy=0, ksize=-1)
+    grad_x = np.absolute(grad_x)
+    max_val = float(np.max(grad_x))
+    if max_val > 0:
+        grad_x = (255.0 * (grad_x - float(np.min(grad_x))) / max_val).astype("uint8")
+    else:
+        grad_x = grad_x.astype("uint8")
+
+    grad_x = cv2.morphologyEx(grad_x, cv2.MORPH_CLOSE, rect_kernel)
+    _, thresh = cv2.threshold(grad_x, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, band_kernel)
+
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best_rect = None
+    best_area = 0.0
+
+    for cnt in contours:
+        rect = cv2.minAreaRect(cnt)
+        (_, cy), (rw, rh), _ = rect
+        long_side = max(rw, rh)
+        short_side = max(1.0, min(rw, rh))
+        aspect = long_side / short_side
+        width_coverage = long_side / float(w)
+        area = long_side * short_side
+
+        if width_coverage >= 0.35 and aspect >= 3.0 and cy >= h * 0.35 and area > best_area:
+            best_area = area
+            best_rect = rect
+
+    if best_rect is None:
+        return gray, False, 0.0
+
+    (cx, cy), (rw, rh), angle = best_rect
+    if rw < rh:
+        rw, rh = rh, rw
+        angle += 90.0
+
+    if angle > 45.0:
+        angle -= 90.0
+    elif angle < -45.0:
+        angle += 90.0
+
+    if abs(angle) > 0.5:
+        rot_matrix = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
+        rotated = cv2.warpAffine(
+            gray,
+            rot_matrix,
+            (w, h),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+    else:
+        rotated = gray
+        angle = 0.0
+
+    pad_x = int(rw * 0.04)
+    pad_y = int(rh * 0.25)
+    x1 = max(0, int(cx - rw / 2) - pad_x)
+    y1 = max(0, int(cy - rh / 2) - pad_y)
+    x2 = min(w, int(cx + rw / 2) + pad_x)
+    y2 = min(h, int(cy + rh / 2) + pad_y)
+
+    roi = rotated[y1:y2, x1:x2]
+    if roi.size == 0 or roi.shape[0] < 20 or roi.shape[1] < 200:
+        return gray, False, 0.0
+
+    return roi, True, round(float(angle), 2)
 
 
 def parse_td3_mrz(mrz_lines: list[str]) -> dict:
@@ -90,19 +211,23 @@ def parse_td3_mrz(mrz_lines: list[str]) -> dict:
     line1 = mrz_lines[-2].ljust(44, "<")[:44]
     line2 = mrz_lines[-1].ljust(44, "<")[:44]
 
-    doc_type = line1[0:2].replace("<", "")
-    issuing_country = line1[2:5].replace("<", "")
+    doc_type = fix_mrz_alpha(line1[0:2].replace("<", ""))
+    issuing_country = fix_mrz_alpha(line1[2:5].replace("<", ""))
     name_section = line1[5:44]
     name_parts = name_section.split("<<", 1)
-    surname = name_parts[0].replace("<", " ").strip()
-    given_names = name_parts[1].replace("<", " ").strip() if len(name_parts) > 1 else ""
+    surname = fix_mrz_alpha(name_parts[0].replace("<", " ")).strip()
+    given_names = (
+        fix_mrz_alpha(name_parts[1].replace("<", " ")).strip()
+        if len(name_parts) > 1
+        else ""
+    )
 
     raw_doc_num = line2[0:9]
     doc_num_check = fix_mrz_digits(line2[9])
-    nationality = line2[10:13].replace("<", "")
+    nationality = fix_mrz_alpha(line2[10:13].replace("<", ""))
     raw_dob = line2[13:19]
     dob_check = fix_mrz_digits(line2[19])
-    sex = line2[20]
+    sex = _normalize_sex_marker(line2[20])
     raw_expiry = line2[21:27]
     expiry_check = fix_mrz_digits(line2[27])
     personal_number = line2[28:42]
@@ -117,7 +242,24 @@ def parse_td3_mrz(mrz_lines: list[str]) -> dict:
     calc_exp_check = str(calculate_icao_check_digit(expiry))
     calc_personal_check = str(calculate_icao_check_digit(personal_number))
 
-    composite_input = line2[0:10] + line2[13:20] + line2[21:43]
+    # Composite input covers document number + check, DOB + check, expiry + personal + check
+    normalized_line2_for_composite = (
+        raw_doc_num
+        + doc_num_check
+        + line2[10:13]
+        + dob
+        + dob_check
+        + line2[20]
+        + expiry
+        + expiry_check
+        + personal_number
+        + personal_check
+    )
+    composite_input = (
+        normalized_line2_for_composite[0:10]
+        + normalized_line2_for_composite[13:20]
+        + normalized_line2_for_composite[21:43]
+    )
     calc_composite_check = str(calculate_icao_check_digit(composite_input))
 
     num_valid = calc_num_check == doc_num_check
@@ -142,7 +284,7 @@ def parse_td3_mrz(mrz_lines: list[str]) -> dict:
             "document_number": raw_doc_num.replace("<", ""),
             "nationality": nationality,
             "date_of_birth": dob,
-            "sex": sex if sex != "<" else "Unspecified",
+            "sex": sex,
             "expiration_date": expiry,
         },
         "mrz_validation_results": {
@@ -200,19 +342,38 @@ def analyze_error_level(image_bytes: bytes, quality: int = 95) -> dict:
 
 
 def check_image_quality(image: np.ndarray) -> dict:
-    """Evaluate image resolution and sharpness using Laplacian variance."""
+    """Evaluate image resolution and sharpness using calibrated Laplacian variance."""
     height, width = image.shape[:2]
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-    low_resolution = width < 600 or height < 400
-    is_blurry = blur_score < 50.0
+
+    # Normalize width to 1000px for blur measurement so high-res phone photos compare fairly
+    if width > 0 and width != 1000:
+        norm_gray = cv2.resize(gray, (1000, max(1, int(height * (1000.0 / width)))))
+    else:
+        norm_gray = gray
+
+    blur_score = float(cv2.Laplacian(norm_gray, cv2.CV_64F).var())
+    low_resolution = width < MIN_DOC_WIDTH or height < MIN_DOC_HEIGHT
+    is_blurry = blur_score < BLUR_VARIANCE_THRESHOLD
+
+    warnings = []
+    if low_resolution:
+        warnings.append(
+            f"Low resolution ({width}x{height}); minimum recommended is {MIN_DOC_WIDTH}x{MIN_DOC_HEIGHT}."
+        )
+    if is_blurry:
+        warnings.append(
+            f"Image appears blurry (sharpness {blur_score:.1f} < {BLUR_VARIANCE_THRESHOLD})."
+        )
 
     return {
         "width": int(width),
         "height": int(height),
         "sharpness_score": round(blur_score, 2),
+        "blur_threshold": BLUR_VARIANCE_THRESHOLD,
         "low_resolution": low_resolution,
         "is_blurry": is_blurry,
+        "warnings": warnings,
         "quality_status": "PASS" if not (low_resolution or is_blurry) else "LOW QUALITY",
     }
 
@@ -224,7 +385,6 @@ def extract_non_mrz_fields(raw_text: str) -> dict:
         r"\b(?:\d{2}[/-]\d{2}[/-]\d{4}|\d{4}[/-]\d{2}[/-]\d{2})\b", raw_text
     )
     id_matches = re.findall(r"\b[A-Z0-9]{6,16}\b", raw_text.upper())
-    # Keep alphanumeric tokens that contain at least one digit to reduce false positives on plain words
     candidate_ids = [token for token in id_matches if any(ch.isdigit() for ch in token)]
 
     return {
@@ -256,21 +416,39 @@ def _require_tesseract() -> None:
         )
 
 
+def _extract_mrz_lines(ocr_text: str) -> list[str]:
+    lines = []
+    for line in ocr_text.splitlines():
+        cleaned = re.sub(r"[^A-Z0-9<]", "", line.strip().upper())
+        if "<" in cleaned and len(cleaned) >= 20:
+            lines.append(cleaned)
+    return lines
+
+
 @app.get("/")
 @app.get("/health")
 def health_check():
     tesseract_cmd = TESSERACT_PATH or configure_tesseract()
+    tesseract_ver = None
+    if tesseract_cmd:
+        try:
+            tesseract_ver = str(pytesseract.get_tesseract_version())
+        except Exception:
+            tesseract_ver = None
+
     return {
         "status": "ok",
         "tesseract_available": tesseract_cmd is not None,
         "tesseract_path": tesseract_cmd,
+        "tesseract_version": tesseract_ver,
+        "ocr_config": MRZ_OCR_CONFIG,
         "opencv_version": cv2.__version__,
     }
 
 
 @app.post("/api/v1/verify-mrz")
 async def verify_passport_mrz(file: UploadFile = File(...)):
-    """Extract passport MRZ, verify ICAO 9303 check digits, and run ELA tampering checks."""
+    """Extract passport MRZ (with ROI deskewing), verify ICAO 9303 check digits, and run ELA."""
     contents = await file.read()
     image = _decode_image_or_400(contents)
     ela_results = analyze_error_level(contents)
@@ -278,25 +456,28 @@ async def verify_passport_mrz(file: UploadFile = File(...)):
 
     _require_tesseract()
 
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    h, w = gray.shape
-    if w < 1200:
-        gray = cv2.resize(gray, (1200, int(h * (1200 / w))))
+    roi_gray, roi_detected, deskew_angle = locate_and_deskew_mrz_roi(image)
+    raw_ocr_text = pytesseract.image_to_string(roi_gray, config=MRZ_OCR_CONFIG)
+    mrz_lines = _extract_mrz_lines(raw_ocr_text)
 
-    ocr_config = r"--psm 6 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<"
-    raw_ocr_text = pytesseract.image_to_string(gray, config=ocr_config)
-
-    mrz_lines = []
-    for line in raw_ocr_text.splitlines():
-        cleaned = re.sub(r"[^A-Z0-9<]", "", line.strip().upper())
-        if "<" in cleaned and len(cleaned) >= 20:
-            mrz_lines.append(cleaned)
+    # Fall back to full-image OCR if ROI extraction did not yield 2 MRZ lines
+    if len(mrz_lines) < 2 and roi_detected:
+        full_gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        h, w = full_gray.shape
+        if w < OCR_TARGET_MIN_WIDTH:
+            full_gray = cv2.resize(
+                full_gray, (OCR_TARGET_MIN_WIDTH, int(h * (OCR_TARGET_MIN_WIDTH / w)))
+            )
+        raw_ocr_text = pytesseract.image_to_string(full_gray, config=MRZ_OCR_CONFIG)
+        mrz_lines = _extract_mrz_lines(raw_ocr_text)
 
     if len(mrz_lines) < 2:
         return {
             "success": False,
             "document_mode": "mrz",
             "message": "MRZ lines could not be extracted from the image.",
+            "mrz_roi_detected": roi_detected,
+            "deskew_angle_deg": deskew_angle,
             "image_quality": quality_results,
             "ela_image_forensics": ela_results,
             "raw_text_detected": raw_ocr_text,
@@ -308,6 +489,8 @@ async def verify_passport_mrz(file: UploadFile = File(...)):
     return {
         "success": True,
         "document_mode": "mrz",
+        "mrz_roi_detected": roi_detected,
+        "deskew_angle_deg": deskew_angle,
         "mrz_lines_detected": parsed["mrz_lines"],
         "extracted_fields": parsed["extracted_fields"],
         "mrz_validation_results": parsed["mrz_validation_results"],
@@ -329,10 +512,12 @@ async def verify_non_mrz_document(file: UploadFile = File(...)):
 
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
-    if w < 1200:
-        gray = cv2.resize(gray, (1200, int(h * (1200 / w))))
+    if w < OCR_TARGET_MIN_WIDTH:
+        gray = cv2.resize(
+            gray, (OCR_TARGET_MIN_WIDTH, int(h * (OCR_TARGET_MIN_WIDTH / w)))
+        )
 
-    raw_ocr_text = pytesseract.image_to_string(gray, config=r"--psm 6")
+    raw_ocr_text = pytesseract.image_to_string(gray, config=NON_MRZ_OCR_CONFIG)
     extracted = extract_non_mrz_fields(raw_ocr_text)
 
     has_text = extracted["line_count"] > 0
