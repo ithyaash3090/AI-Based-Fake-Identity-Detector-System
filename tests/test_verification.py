@@ -186,3 +186,92 @@ def test_invalid_image_returns_400():
         files={"file": ("bad.png", b"not-an-image", "image/png")},
     )
     assert response.status_code == 400
+
+
+def test_preprocess_for_ocr_output_properties():
+    low_contrast = np.full((300, 600, 3), 150, dtype=np.uint8)
+    cv2.putText(
+        low_contrast,
+        "PASSPORT 12345",
+        (40, 160),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.0,
+        (115, 115, 115),
+        2,
+    )
+
+    binary = main.preprocess_for_ocr(low_contrast)
+    assert binary.shape == (300, 600)
+    assert binary.dtype == np.uint8
+    assert set(np.unique(binary).tolist()).issubset({0, 255})
+
+    gray_input = cv2.cvtColor(low_contrast, cv2.COLOR_BGR2GRAY)
+    denoised = main.preprocess_for_ocr(gray_input, apply_threshold=False)
+    assert denoised.shape == (300, 600)
+    assert denoised.dtype == np.uint8
+    assert int(denoised.max()) - int(denoised.min()) > int(gray_input.max()) - int(gray_input.min())
+
+
+def test_preprocess_for_ocr_uneven_lighting_and_noise():
+    base = np.ones((200, 800), dtype=np.uint8) * 255
+    cv2.putText(base, "LEFT SHADOW", (40, 110), cv2.FONT_HERSHEY_SIMPLEX, 1.0, 0, 3)
+    cv2.putText(base, "RIGHT BRIGHT", (450, 110), cv2.FONT_HERSHEY_SIMPLEX, 1.0, 0, 3)
+
+    # Darken left side significantly compared to right side and add sensor noise
+    gradient = np.linspace(0.30, 1.0, 800, dtype=np.float32)[None, :]
+    rng = np.random.default_rng(7)
+    noisy = np.clip(
+        base.astype(np.float32) * gradient + rng.normal(0.0, 8.0, size=base.shape),
+        0,
+        255,
+    ).astype(np.uint8)
+
+    result = main.preprocess_for_ocr(noisy)
+    left_band = result[70:130, 35:320]
+    right_band = result[70:130, 445:740]
+
+    # Both shadowed and bright text regions must retain dark strokes and bright background
+    assert 0.02 < float(np.mean(left_band == 0)) < 0.45
+    assert 0.02 < float(np.mean(right_band == 0)) < 0.45
+
+
+def test_preprocess_for_ocr_edge_cases():
+    blank_white = np.ones((120, 240, 3), dtype=np.uint8) * 255
+    processed_blank = main.preprocess_for_ocr(blank_white)
+    assert processed_blank.shape == (120, 240)
+    assert np.all(processed_blank == 255)
+
+    try:
+        main.preprocess_for_ocr(np.array([], dtype=np.uint8))
+        assert False, "Expected ValueError for empty image"
+    except ValueError:
+        pass
+
+
+def test_endpoints_apply_ocr_preprocessing():
+    png_bytes = _make_png_bytes(1000, 600)
+    mock_mrz = (
+        "P<INDDEMO<<NAME<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<\n"
+        "J1234567<9IND9001011M3001019<<<<<<<<<<<<<<02\n"
+    )
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.preprocess_for_ocr", wraps=main.preprocess_for_ocr
+    ) as spy_prep, patch("main.pytesseract.image_to_string", return_value=mock_mrz):
+        res_mrz = client.post(
+            "/api/v1/verify-mrz",
+            files={"file": ("passport.png", png_bytes, "image/png")},
+        )
+        assert res_mrz.status_code == 200
+        assert spy_prep.call_count >= 1
+
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.preprocess_for_ocr", wraps=main.preprocess_for_ocr
+    ) as spy_prep, patch(
+        "main.pytesseract.image_to_string", return_value="ID NUMBER: ID98765432"
+    ):
+        res_non = client.post(
+            "/api/v1/verify-non-mrz",
+            files={"file": ("id.png", png_bytes, "image/png")},
+        )
+        assert res_non.status_code == 200
+        assert spy_prep.call_count == 1
