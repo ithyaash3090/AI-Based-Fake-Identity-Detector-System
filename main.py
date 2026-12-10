@@ -24,6 +24,15 @@ MIN_DOC_WIDTH = 600
 MIN_DOC_HEIGHT = 380
 BLUR_VARIANCE_THRESHOLD = 45.0
 
+# OCR preprocessing parameters (Issue #17)
+CLAHE_CLIP_LIMIT = 2.0
+CLAHE_TILE_GRID_SIZE = (8, 8)
+BILATERAL_D = 5
+BILATERAL_SIGMA_COLOR = 50
+BILATERAL_SIGMA_SPACE = 50
+ADAPTIVE_THRESH_BLOCK_SIZE = 31
+ADAPTIVE_THRESH_C = 11
+
 DIGIT_CONFUSION_MAP = {
     "O": "0",
     "Q": "0",
@@ -122,14 +131,76 @@ def _normalize_sex_marker(raw_sex: str) -> str:
     return "Unspecified"
 
 
+def _ensure_grayscale(image: np.ndarray) -> np.ndarray:
+    """Convert a BGR/BGRA image to 2D uint8 grayscale, or copy if already grayscale."""
+    if image is None or image.size == 0:
+        raise ValueError("Input image is empty.")
+    if image.ndim == 2:
+        gray = image.copy()
+    elif image.ndim == 3 and image.shape[2] == 3:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    elif image.ndim == 3 and image.shape[2] == 4:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
+    else:
+        raise ValueError(f"Unsupported image shape for grayscale conversion: {image.shape}")
+
+    if gray.dtype != np.uint8:
+        gray = np.clip(gray, 0, 255).astype(np.uint8)
+    return gray
+
+
+def _resize_to_min_width(
+    gray: np.ndarray, min_width: int = OCR_TARGET_MIN_WIDTH
+) -> np.ndarray:
+    """Upscale a grayscale image proportionally if its width is below min_width."""
+    h, w = gray.shape[:2]
+    if 0 < w < min_width:
+        scale = min_width / float(w)
+        return cv2.resize(
+            gray, (min_width, max(1, int(h * scale))), interpolation=cv2.INTER_CUBIC
+        )
+    return gray
+
+
+def preprocess_for_ocr(image: np.ndarray, *, apply_threshold: bool = True) -> np.ndarray:
+    """Normalize grayscale contrast (CLAHE), denoise with bilateral filter, and binarize for OCR."""
+    gray = _ensure_grayscale(image)
+
+    # Stretch dynamic range only when image is non-constant so blank inputs stay uniform
+    if int(gray.max()) > int(gray.min()):
+        normalized = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
+    else:
+        normalized = gray
+
+    clahe = cv2.createCLAHE(
+        clipLimit=CLAHE_CLIP_LIMIT, tileGridSize=CLAHE_TILE_GRID_SIZE
+    )
+    enhanced = clahe.apply(normalized)
+
+    denoised = cv2.bilateralFilter(
+        enhanced,
+        d=BILATERAL_D,
+        sigmaColor=BILATERAL_SIGMA_COLOR,
+        sigmaSpace=BILATERAL_SIGMA_SPACE,
+    )
+
+    if not apply_threshold:
+        return denoised
+
+    return cv2.adaptiveThreshold(
+        denoised,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY,
+        ADAPTIVE_THRESH_BLOCK_SIZE,
+        ADAPTIVE_THRESH_C,
+    )
+
+
 def locate_and_deskew_mrz_roi(image: np.ndarray) -> tuple[np.ndarray, bool, float]:
     """Locate the MRZ strip using morphological operations and deskew it if tilted."""
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    gray = _resize_to_min_width(_ensure_grayscale(image))
     h, w = gray.shape
-    if w < OCR_TARGET_MIN_WIDTH:
-        scale = OCR_TARGET_MIN_WIDTH / w
-        gray = cv2.resize(gray, (OCR_TARGET_MIN_WIDTH, int(h * scale)))
-        h, w = gray.shape
 
     rect_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (35, 9))
     band_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 35))
@@ -457,18 +528,17 @@ async def verify_passport_mrz(file: UploadFile = File(...)):
     _require_tesseract()
 
     roi_gray, roi_detected, deskew_angle = locate_and_deskew_mrz_roi(image)
-    raw_ocr_text = pytesseract.image_to_string(roi_gray, config=MRZ_OCR_CONFIG)
+    preprocessed_roi = preprocess_for_ocr(roi_gray)
+    raw_ocr_text = pytesseract.image_to_string(preprocessed_roi, config=MRZ_OCR_CONFIG)
     mrz_lines = _extract_mrz_lines(raw_ocr_text)
 
     # Fall back to full-image OCR if ROI extraction did not yield 2 MRZ lines
     if len(mrz_lines) < 2 and roi_detected:
-        full_gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        h, w = full_gray.shape
-        if w < OCR_TARGET_MIN_WIDTH:
-            full_gray = cv2.resize(
-                full_gray, (OCR_TARGET_MIN_WIDTH, int(h * (OCR_TARGET_MIN_WIDTH / w)))
-            )
-        raw_ocr_text = pytesseract.image_to_string(full_gray, config=MRZ_OCR_CONFIG)
+        full_gray = _resize_to_min_width(_ensure_grayscale(image))
+        preprocessed_full = preprocess_for_ocr(full_gray)
+        raw_ocr_text = pytesseract.image_to_string(
+            preprocessed_full, config=MRZ_OCR_CONFIG
+        )
         mrz_lines = _extract_mrz_lines(raw_ocr_text)
 
     if len(mrz_lines) < 2:
@@ -510,14 +580,10 @@ async def verify_non_mrz_document(file: UploadFile = File(...)):
 
     _require_tesseract()
 
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    h, w = gray.shape
-    if w < OCR_TARGET_MIN_WIDTH:
-        gray = cv2.resize(
-            gray, (OCR_TARGET_MIN_WIDTH, int(h * (OCR_TARGET_MIN_WIDTH / w)))
-        )
+    gray = _resize_to_min_width(_ensure_grayscale(image))
+    preprocessed = preprocess_for_ocr(gray)
 
-    raw_ocr_text = pytesseract.image_to_string(gray, config=NON_MRZ_OCR_CONFIG)
+    raw_ocr_text = pytesseract.image_to_string(preprocessed, config=NON_MRZ_OCR_CONFIG)
     extracted = extract_non_mrz_fields(raw_ocr_text)
 
     has_text = extracted["line_count"] > 0
