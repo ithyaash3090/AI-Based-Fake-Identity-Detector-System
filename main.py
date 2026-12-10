@@ -543,7 +543,7 @@ def analyze_error_level(image_bytes: bytes, quality: int = 95) -> dict:
 
     ela_image = ImageChops.difference(original, resaved)
     extrema = ela_image.getextrema()
-    max_diff = max(ex[1] for ex in extrema) or 1
+    max_diff = max(ex[1] if isinstance(ex, tuple) else ex for ex in extrema) or 1
 
     scale = 255.0 / max_diff
     ela_image = ImageEnhance.Brightness(ela_image).enhance(scale)
@@ -639,6 +639,14 @@ def _require_tesseract() -> None:
         )
 
 
+def _ocr_to_str(image: np.ndarray, config: str) -> str:
+    """Run Tesseract OCR and return text as a string."""
+    result = pytesseract.image_to_string(image, config=config)
+    if isinstance(result, bytes):
+        return result.decode("utf-8", errors="ignore")
+    return result if isinstance(result, str) else str(result)
+
+
 def _extract_mrz_lines(ocr_text: str) -> list[str]:
     lines = []
     for line in ocr_text.splitlines():
@@ -680,7 +688,7 @@ async def verify_passport_mrz(file: UploadFile = File(...)):
     _require_tesseract()
 
     roi_gray, roi_detected, deskew_angle = locate_and_deskew_mrz_roi(image)
-    raw_ocr_text = pytesseract.image_to_string(roi_gray, config=MRZ_OCR_CONFIG)
+    raw_ocr_text = _ocr_to_str(roi_gray, config=MRZ_OCR_CONFIG)
     mrz_lines = _extract_mrz_lines(raw_ocr_text)
 
     # Fall back to full-image OCR if ROI extraction missed lines (including clipped 3-line TD1)
@@ -694,7 +702,7 @@ async def verify_passport_mrz(file: UploadFile = File(...)):
             full_gray = cv2.resize(
                 full_gray, (OCR_TARGET_MIN_WIDTH, int(h * (OCR_TARGET_MIN_WIDTH / w)))
             )
-        fallback_ocr_text = pytesseract.image_to_string(full_gray, config=MRZ_OCR_CONFIG)
+        fallback_ocr_text = _ocr_to_str(full_gray, config=MRZ_OCR_CONFIG)
         fallback_lines = _extract_mrz_lines(fallback_ocr_text)
         if len(fallback_lines) >= len(mrz_lines):
             raw_ocr_text = fallback_ocr_text
@@ -747,7 +755,7 @@ async def verify_non_mrz_document(file: UploadFile = File(...)):
             gray, (OCR_TARGET_MIN_WIDTH, int(h * (OCR_TARGET_MIN_WIDTH / w)))
         )
 
-    raw_ocr_text = pytesseract.image_to_string(gray, config=NON_MRZ_OCR_CONFIG)
+    raw_ocr_text = _ocr_to_str(gray, config=NON_MRZ_OCR_CONFIG)
     extracted = extract_non_mrz_fields(raw_ocr_text)
 
     has_text = extracted["line_count"] > 0
