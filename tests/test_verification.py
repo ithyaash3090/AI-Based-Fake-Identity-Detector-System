@@ -11,6 +11,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import main
+import face_utils
 
 client = TestClient(main.app)
 
@@ -186,6 +187,83 @@ def test_invalid_image_returns_400():
         files={"file": ("bad.png", b"not-an-image", "image/png")},
     )
     assert response.status_code == 400
+
+
+def test_crop_document_face_selects_largest_and_pads():
+    doc = np.ones((600, 1000, 3), dtype=np.uint8) * 240
+    boxes = [(40, 40, 40, 40), (120, 150, 140, 140)]
+
+    with patch("face_utils._detect_boxes", return_value=boxes):
+        res = face_utils.crop_document_face(doc)
+
+    assert res["face_found"] is True
+    assert res["bbox"] == (120, 150, 140, 140)
+    assert res["padded_bbox"] == (85, 101, 295, 325)
+    assert res["cropped_face"] is not None
+    assert res["cropped_face"].shape == (224, 210, 3)
+
+
+def test_crop_document_face_no_face_returns_clear_message():
+    text_only_doc = np.ones((600, 1000, 3), dtype=np.uint8) * 255
+    cv2.putText(
+        text_only_doc,
+        "TEXT ONLY DOCUMENT",
+        (100, 200),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.0,
+        (0, 0, 0),
+        2,
+    )
+    res = face_utils.crop_document_face(text_only_doc)
+    assert res["face_found"] is False
+    assert res["cropped_face"] is None
+    assert "no face detected" in res["message"].lower()
+
+
+def test_compare_document_face_skips_arcface_when_no_face():
+    doc = np.ones((600, 1000, 3), dtype=np.uint8) * 255
+    cam = np.ones((300, 300, 3), dtype=np.uint8) * 200
+    calls = []
+
+    def fake_verify(**kwargs):
+        calls.append(kwargs)
+        return {"verified": True, "distance": 0.25}
+
+    res = face_utils.compare_document_face(doc, cam, verify_fn=fake_verify)
+    assert res["face_found"] is False
+    assert res["matched"] is False
+    assert res["distance"] is None
+    assert len(calls) == 0
+    assert "no face detected" in res["message"].lower()
+
+
+def test_compare_document_face_passes_cropped_portrait_to_arcface():
+    doc = np.ones((600, 1000, 3), dtype=np.uint8) * 255
+    cam = np.ones((300, 300, 3), dtype=np.uint8) * 200
+    captured = {}
+
+    def fake_verify_match(**kwargs):
+        captured["img1_shape"] = kwargs["img1_path"].shape
+        return {"verified": True, "distance": 0.31}
+
+    with patch("face_utils._detect_boxes", return_value=[(100, 100, 120, 120)]):
+        res = face_utils.compare_document_face(doc, cam, verify_fn=fake_verify_match)
+
+    assert res["face_found"] is True
+    assert res["matched"] is True
+    assert res["distance"] == 0.31
+    assert captured["img1_shape"] != doc.shape
+    assert captured["img1_shape"] == res["cropped_face"].shape
+
+    def fake_verify_mismatch(**kwargs):
+        return {"verified": True, "distance": 0.78}
+
+    with patch("face_utils._detect_boxes", return_value=[(100, 100, 120, 120)]):
+        res_mismatch = face_utils.compare_document_face(
+            doc, cam, verify_fn=fake_verify_mismatch
+        )
+    assert res_mismatch["matched"] is False
+    assert "mismatch" in res_mismatch["message"].lower()
 
 
 def test_detect_mrz_format_td1_td2_td3_and_noisy_headers():
