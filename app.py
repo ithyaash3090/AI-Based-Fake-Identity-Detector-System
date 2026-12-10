@@ -7,6 +7,8 @@ import streamlit as st
 from deepface import DeepFace
 from PIL import Image
 
+from face_utils import compare_document_face
+
 st.set_page_config(
     page_title="Document Verification Dashboard",
     layout="wide",
@@ -130,25 +132,26 @@ if st.button("Run Verification"):
                 if doc_bgr is None or cam_bgr is None:
                     st.error("Could not decode one of the images. Please upload valid JPG or PNG files.")
                 else:
-                    doc_rgb = cv2.cvtColor(doc_bgr, cv2.COLOR_BGR2RGB)
-                    cam_rgb = cv2.cvtColor(cam_bgr, cv2.COLOR_BGR2RGB)
-
                     try:
-                        face_verify = DeepFace.verify(
-                            img1_path=doc_rgb,
-                            img2_path=cam_rgb,
-                            model_name="ArcFace",
-                            detector_backend="opencv",
-                            enforce_detection=False,
-                            distance_metric="cosine",
+                        face_result = compare_document_face(
+                            doc_bgr,
+                            cam_bgr,
+                            verify_fn=DeepFace.verify,
                         )
-
-                        is_matched = face_verify.get("verified", False)
-                        distance = round(float(face_verify.get("distance", 1.0)), 4)
-
-                        if is_matched and distance < 0.65:
-                            st.success(f"Face match confirmed (cosine distance: {distance})")
+                        if not face_result["face_found"]:
+                            st.warning(face_result["message"])
                         else:
-                            st.error(f"Face mismatch (cosine distance: {distance})")
+                            cropped_rgb = cv2.cvtColor(
+                                face_result["cropped_face"], cv2.COLOR_BGR2RGB
+                            )
+                            st.image(
+                                cropped_rgb,
+                                caption="Cropped Document Portrait",
+                                width=220,
+                            )
+                            if face_result["matched"]:
+                                st.success(face_result["message"])
+                            else:
+                                st.error(face_result["message"])
                     except Exception as exc:
                         st.error(f"Face matching error: {exc}")
