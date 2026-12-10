@@ -24,6 +24,15 @@ MIN_DOC_WIDTH = 600
 MIN_DOC_HEIGHT = 380
 BLUR_VARIANCE_THRESHOLD = 45.0
 
+# OCR preprocessing parameters (Issue #17)
+CLAHE_CLIP_LIMIT = 2.0
+CLAHE_TILE_GRID_SIZE = (8, 8)
+BILATERAL_D = 5
+BILATERAL_SIGMA_COLOR = 50
+BILATERAL_SIGMA_SPACE = 50
+ADAPTIVE_THRESH_BLOCK_SIZE = 31
+ADAPTIVE_THRESH_C = 11
+
 DIGIT_CONFUSION_MAP = {
     "O": "0",
     "Q": "0",
@@ -122,14 +131,76 @@ def _normalize_sex_marker(raw_sex: str) -> str:
     return "Unspecified"
 
 
+def _ensure_grayscale(image: np.ndarray) -> np.ndarray:
+    """Convert a BGR/BGRA image to 2D uint8 grayscale, or copy if already grayscale."""
+    if image is None or image.size == 0:
+        raise ValueError("Input image is empty.")
+    if image.ndim == 2:
+        gray = image.copy()
+    elif image.ndim == 3 and image.shape[2] == 3:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    elif image.ndim == 3 and image.shape[2] == 4:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
+    else:
+        raise ValueError(f"Unsupported image shape for grayscale conversion: {image.shape}")
+
+    if gray.dtype != np.uint8:
+        gray = np.clip(gray, 0, 255).astype(np.uint8)
+    return gray
+
+
+def _resize_to_min_width(
+    gray: np.ndarray, min_width: int = OCR_TARGET_MIN_WIDTH
+) -> np.ndarray:
+    """Upscale a grayscale image proportionally if its width is below min_width."""
+    h, w = gray.shape[:2]
+    if 0 < w < min_width:
+        scale = min_width / float(w)
+        return cv2.resize(
+            gray, (min_width, max(1, int(h * scale))), interpolation=cv2.INTER_CUBIC
+        )
+    return gray
+
+
+def preprocess_for_ocr(image: np.ndarray, *, apply_threshold: bool = True) -> np.ndarray:
+    """Normalize grayscale contrast (CLAHE), denoise with bilateral filter, and binarize for OCR."""
+    gray = _ensure_grayscale(image)
+
+    # Stretch dynamic range only when image is non-constant so blank inputs stay uniform
+    if int(gray.max()) > int(gray.min()):
+        normalized = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
+    else:
+        normalized = gray
+
+    clahe = cv2.createCLAHE(
+        clipLimit=CLAHE_CLIP_LIMIT, tileGridSize=CLAHE_TILE_GRID_SIZE
+    )
+    enhanced = clahe.apply(normalized)
+
+    denoised = cv2.bilateralFilter(
+        enhanced,
+        d=BILATERAL_D,
+        sigmaColor=BILATERAL_SIGMA_COLOR,
+        sigmaSpace=BILATERAL_SIGMA_SPACE,
+    )
+
+    if not apply_threshold:
+        return denoised
+
+    return cv2.adaptiveThreshold(
+        denoised,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY,
+        ADAPTIVE_THRESH_BLOCK_SIZE,
+        ADAPTIVE_THRESH_C,
+    )
+
+
 def locate_and_deskew_mrz_roi(image: np.ndarray) -> tuple[np.ndarray, bool, float]:
     """Locate the MRZ strip using morphological operations and deskew it if tilted."""
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    gray = _resize_to_min_width(_ensure_grayscale(image))
     h, w = gray.shape
-    if w < OCR_TARGET_MIN_WIDTH:
-        scale = OCR_TARGET_MIN_WIDTH / w
-        gray = cv2.resize(gray, (OCR_TARGET_MIN_WIDTH, int(h * scale)))
-        h, w = gray.shape
 
     rect_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (35, 9))
     band_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 35))
@@ -206,14 +277,8 @@ def locate_and_deskew_mrz_roi(image: np.ndarray) -> tuple[np.ndarray, bool, floa
     return roi, True, round(float(angle), 2)
 
 
-def parse_td3_mrz(mrz_lines: list[str]) -> dict:
-    """Parse two-line TD3 passport MRZ and validate ICAO 9303 check digits."""
-    line1 = mrz_lines[-2].ljust(44, "<")[:44]
-    line2 = mrz_lines[-1].ljust(44, "<")[:44]
-
-    doc_type = fix_mrz_alpha(line1[0:2].replace("<", ""))
-    issuing_country = fix_mrz_alpha(line1[2:5].replace("<", ""))
-    name_section = line1[5:44]
+def _parse_mrz_name(name_section: str) -> tuple[str, str]:
+    """Split an MRZ name field (SURNAME<<GIVEN<NAMES) and fix OCR alpha misreads."""
     name_parts = name_section.split("<<", 1)
     surname = fix_mrz_alpha(name_parts[0].replace("<", " ")).strip()
     given_names = (
@@ -221,92 +286,321 @@ def parse_td3_mrz(mrz_lines: list[str]) -> dict:
         if len(name_parts) > 1
         else ""
     )
+    return surname, given_names
 
-    raw_doc_num = line2[0:9]
-    doc_num_check = fix_mrz_digits(line2[9])
-    nationality = fix_mrz_alpha(line2[10:13].replace("<", ""))
-    raw_dob = line2[13:19]
-    dob_check = fix_mrz_digits(line2[19])
-    sex = _normalize_sex_marker(line2[20])
-    raw_expiry = line2[21:27]
-    expiry_check = fix_mrz_digits(line2[27])
-    personal_number = line2[28:42]
-    personal_check = fix_mrz_digits(line2[42])
-    composite_check = fix_mrz_digits(line2[43])
 
-    dob = fix_mrz_digits(raw_dob)
-    expiry = fix_mrz_digits(raw_expiry)
+def _resolve_extended_doc_number(
+    raw_doc_num: str, raw_check: str, optional_data: str
+) -> tuple[str, str, str]:
+    """Handle standard 9-char and extended >9-char TD1/TD2 document numbers."""
+    if raw_check == "<":
+        extra = optional_data.split("<", 1)[0]
+        if len(extra) >= 2:
+            full_doc_num = raw_doc_num + extra[:-1]
+            return full_doc_num, full_doc_num, fix_mrz_digits(extra[-1])
+    return raw_doc_num, raw_doc_num.replace("<", ""), fix_mrz_digits(raw_check)
 
-    calc_num_check = str(calculate_icao_check_digit(raw_doc_num))
+
+def _format_checksum_result(valid: bool, calc: str, read: str) -> str:
+    return "PASS" if valid else f"FAIL (calc {calc} vs read {read})"
+
+
+def _build_mrz_result(
+    *,
+    mrz_format: str,
+    mrz_lines: list[str],
+    doc_type: str,
+    issuing_country: str,
+    surname: str,
+    given_names: str,
+    doc_num_for_checksum: str,
+    display_doc_num: str,
+    doc_num_check: str,
+    nationality: str,
+    dob: str,
+    dob_check: str,
+    sex: str,
+    expiry: str,
+    expiry_check: str,
+    composite_input: str,
+    composite_check: str,
+    personal_number: Optional[str] = None,
+    personal_check: Optional[str] = None,
+) -> dict:
+    """Validate ICAO 9303 check digits and build a unified MRZ response payload."""
+    calc_num_check = str(calculate_icao_check_digit(doc_num_for_checksum))
     calc_dob_check = str(calculate_icao_check_digit(dob))
     calc_exp_check = str(calculate_icao_check_digit(expiry))
-    calc_personal_check = str(calculate_icao_check_digit(personal_number))
-
-    # Composite input covers document number + check, DOB + check, expiry + personal + check
-    normalized_line2_for_composite = (
-        raw_doc_num
-        + doc_num_check
-        + line2[10:13]
-        + dob
-        + dob_check
-        + line2[20]
-        + expiry
-        + expiry_check
-        + personal_number
-        + personal_check
-    )
-    composite_input = (
-        normalized_line2_for_composite[0:10]
-        + normalized_line2_for_composite[13:20]
-        + normalized_line2_for_composite[21:43]
-    )
     calc_composite_check = str(calculate_icao_check_digit(composite_input))
 
     num_valid = calc_num_check == doc_num_check
     dob_valid = calc_dob_check == dob_check
     exp_valid = calc_exp_check == expiry_check
-    personal_valid = (
-        True
-        if personal_number == "<" * 14 and personal_check in ("<", "0")
-        else calc_personal_check == personal_check
-    )
     composite_valid = calc_composite_check == composite_check
+
+    if personal_number is not None and personal_check is not None:
+        calc_personal_check = str(calculate_icao_check_digit(personal_number))
+        personal_valid = (
+            True
+            if personal_number == "<" * 14 and personal_check in ("<", "0")
+            else calc_personal_check == personal_check
+        )
+        personal_status = _format_checksum_result(
+            personal_valid, calc_personal_check, personal_check
+        )
+    else:
+        personal_status = "N/A"
 
     core_valid = num_valid and dob_valid and exp_valid
 
     return {
-        "mrz_lines": [line1, line2],
+        "mrz_format": mrz_format,
+        "mrz_lines": mrz_lines,
         "extracted_fields": {
             "document_type": doc_type,
             "issuing_country": issuing_country,
             "surname": surname,
             "given_names": given_names,
-            "document_number": raw_doc_num.replace("<", ""),
+            "document_number": display_doc_num,
             "nationality": nationality,
             "date_of_birth": dob,
             "sex": sex,
             "expiration_date": expiry,
         },
         "mrz_validation_results": {
-            "document_number_checksum": "PASS"
-            if num_valid
-            else f"FAIL (calc {calc_num_check} vs read {doc_num_check})",
-            "dob_checksum": "PASS"
-            if dob_valid
-            else f"FAIL (calc {calc_dob_check} vs read {dob_check})",
-            "expiry_checksum": "PASS"
-            if exp_valid
-            else f"FAIL (calc {calc_exp_check} vs read {expiry_check})",
-            "personal_number_checksum": "PASS"
-            if personal_valid
-            else f"FAIL (calc {calc_personal_check} vs read {personal_check})",
-            "composite_checksum": "PASS"
-            if composite_valid
-            else f"FAIL (calc {calc_composite_check} vs read {composite_check})",
+            "document_number_checksum": _format_checksum_result(
+                num_valid, calc_num_check, doc_num_check
+            ),
+            "dob_checksum": _format_checksum_result(
+                dob_valid, calc_dob_check, dob_check
+            ),
+            "expiry_checksum": _format_checksum_result(
+                exp_valid, calc_exp_check, expiry_check
+            ),
+            "personal_number_checksum": personal_status,
+            "composite_checksum": _format_checksum_result(
+                composite_valid, calc_composite_check, composite_check
+            ),
             "mrz_checksum_status": "VALID" if core_valid else "CHECKSUM FAILED",
         },
         "mrz_passed": core_valid,
     }
+
+
+def detect_mrz_format(mrz_lines: list[str]) -> str:
+    """Detect MRZ format (TD1: 3x30, TD2: 2x36, TD3: 2x44) by line count and length."""
+    if len(mrz_lines) < 2:
+        raise ValueError("At least 2 MRZ lines are required to detect MRZ format.")
+
+    if len(mrz_lines) >= 3 and all(27 <= len(line) <= 33 for line in mrz_lines[-3:]):
+        return "TD1"
+    if all(40 <= len(line) <= 48 for line in mrz_lines[-2:]):
+        return "TD3"
+    if all(33 <= len(line) <= 39 for line in mrz_lines[-2:]):
+        return "TD2"
+
+    if len(mrz_lines) >= 3:
+        avg_last_3 = sum(len(line) for line in mrz_lines[-3:]) / 3.0
+        if avg_last_3 <= 33.0:
+            return "TD1"
+
+    avg_last_2 = sum(len(line) for line in mrz_lines[-2:]) / 2.0
+    if avg_last_2 <= 39.5:
+        return "TD2"
+    return "TD3"
+
+
+def parse_td1_mrz(mrz_lines: list[str]) -> dict:
+    """Parse three-line TD1 ID card MRZ (3x30) and validate ICAO 9303 check digits."""
+    if len(mrz_lines) < 3:
+        raise ValueError("TD1 MRZ parsing requires 3 lines.")
+
+    line1 = mrz_lines[-3].ljust(30, "<")[:30]
+    line2 = mrz_lines[-2].ljust(30, "<")[:30]
+    line3 = mrz_lines[-1].ljust(30, "<")[:30]
+
+    doc_type = fix_mrz_alpha(line1[0:2].replace("<", ""))
+    issuing_country = fix_mrz_alpha(line1[2:5].replace("<", ""))
+    raw_doc_num = line1[5:14]
+    raw_doc_check = line1[14]
+    optional_data_1 = line1[15:30]
+
+    doc_num_checksum_input, display_doc_num, doc_num_check = _resolve_extended_doc_number(
+        raw_doc_num, raw_doc_check, optional_data_1
+    )
+
+    dob = fix_mrz_digits(line2[0:6])
+    dob_check = fix_mrz_digits(line2[6])
+    sex = _normalize_sex_marker(line2[7])
+    expiry = fix_mrz_digits(line2[8:14])
+    expiry_check = fix_mrz_digits(line2[14])
+    nationality = fix_mrz_alpha(line2[15:18].replace("<", ""))
+    optional_data_2 = line2[18:29]
+    composite_check = fix_mrz_digits(line2[29])
+
+    surname, given_names = _parse_mrz_name(line3)
+
+    # TD1 composite covers line1[5:30] + line2[0:7] + line2[8:15] + line2[18:29]
+    composite_doc_check = raw_doc_check if raw_doc_check == "<" else fix_mrz_digits(raw_doc_check)
+    composite_input = (
+        raw_doc_num
+        + composite_doc_check
+        + optional_data_1
+        + dob
+        + dob_check
+        + expiry
+        + expiry_check
+        + optional_data_2
+    )
+
+    return _build_mrz_result(
+        mrz_format="TD1",
+        mrz_lines=[line1, line2, line3],
+        doc_type=doc_type,
+        issuing_country=issuing_country,
+        surname=surname,
+        given_names=given_names,
+        doc_num_for_checksum=doc_num_checksum_input,
+        display_doc_num=display_doc_num,
+        doc_num_check=doc_num_check,
+        nationality=nationality,
+        dob=dob,
+        dob_check=dob_check,
+        sex=sex,
+        expiry=expiry,
+        expiry_check=expiry_check,
+        composite_input=composite_input,
+        composite_check=composite_check,
+    )
+
+
+def parse_td2_mrz(mrz_lines: list[str]) -> dict:
+    """Parse two-line TD2 travel document MRZ (2x36) and validate ICAO 9303 check digits."""
+    if len(mrz_lines) < 2:
+        raise ValueError("TD2 MRZ parsing requires 2 lines.")
+
+    line1 = mrz_lines[-2].ljust(36, "<")[:36]
+    line2 = mrz_lines[-1].ljust(36, "<")[:36]
+
+    doc_type = fix_mrz_alpha(line1[0:2].replace("<", ""))
+    issuing_country = fix_mrz_alpha(line1[2:5].replace("<", ""))
+    surname, given_names = _parse_mrz_name(line1[5:36])
+
+    raw_doc_num = line2[0:9]
+    raw_doc_check = line2[9]
+    nationality = fix_mrz_alpha(line2[10:13].replace("<", ""))
+    dob = fix_mrz_digits(line2[13:19])
+    dob_check = fix_mrz_digits(line2[19])
+    sex = _normalize_sex_marker(line2[20])
+    expiry = fix_mrz_digits(line2[21:27])
+    expiry_check = fix_mrz_digits(line2[27])
+    optional_data = line2[28:35]
+    composite_check = fix_mrz_digits(line2[35])
+
+    doc_num_checksum_input, display_doc_num, doc_num_check = _resolve_extended_doc_number(
+        raw_doc_num, raw_doc_check, optional_data
+    )
+
+    # TD2 composite covers line2[0:10] + line2[13:20] + line2[21:35]
+    composite_doc_check = raw_doc_check if raw_doc_check == "<" else fix_mrz_digits(raw_doc_check)
+    composite_input = (
+        raw_doc_num
+        + composite_doc_check
+        + dob
+        + dob_check
+        + expiry
+        + expiry_check
+        + optional_data
+    )
+
+    return _build_mrz_result(
+        mrz_format="TD2",
+        mrz_lines=[line1, line2],
+        doc_type=doc_type,
+        issuing_country=issuing_country,
+        surname=surname,
+        given_names=given_names,
+        doc_num_for_checksum=doc_num_checksum_input,
+        display_doc_num=display_doc_num,
+        doc_num_check=doc_num_check,
+        nationality=nationality,
+        dob=dob,
+        dob_check=dob_check,
+        sex=sex,
+        expiry=expiry,
+        expiry_check=expiry_check,
+        composite_input=composite_input,
+        composite_check=composite_check,
+    )
+
+
+def parse_td3_mrz(mrz_lines: list[str]) -> dict:
+    """Parse two-line TD3 passport MRZ (2x44) and validate ICAO 9303 check digits."""
+    if len(mrz_lines) < 2:
+        raise ValueError("TD3 MRZ parsing requires 2 lines.")
+
+    line1 = mrz_lines[-2].ljust(44, "<")[:44]
+    line2 = mrz_lines[-1].ljust(44, "<")[:44]
+
+    doc_type = fix_mrz_alpha(line1[0:2].replace("<", ""))
+    issuing_country = fix_mrz_alpha(line1[2:5].replace("<", ""))
+    surname, given_names = _parse_mrz_name(line1[5:44])
+
+    raw_doc_num = line2[0:9]
+    doc_num_check = fix_mrz_digits(line2[9])
+    nationality = fix_mrz_alpha(line2[10:13].replace("<", ""))
+    dob = fix_mrz_digits(line2[13:19])
+    dob_check = fix_mrz_digits(line2[19])
+    sex = _normalize_sex_marker(line2[20])
+    expiry = fix_mrz_digits(line2[21:27])
+    expiry_check = fix_mrz_digits(line2[27])
+    personal_number = line2[28:42]
+    personal_check = fix_mrz_digits(line2[42])
+    composite_check = fix_mrz_digits(line2[43])
+
+    # Composite input covers document number + check, DOB + check, expiry + personal + check
+    composite_input = (
+        raw_doc_num
+        + doc_num_check
+        + dob
+        + dob_check
+        + expiry
+        + expiry_check
+        + personal_number
+        + personal_check
+    )
+
+    return _build_mrz_result(
+        mrz_format="TD3",
+        mrz_lines=[line1, line2],
+        doc_type=doc_type,
+        issuing_country=issuing_country,
+        surname=surname,
+        given_names=given_names,
+        doc_num_for_checksum=raw_doc_num,
+        display_doc_num=raw_doc_num.replace("<", ""),
+        doc_num_check=doc_num_check,
+        nationality=nationality,
+        dob=dob,
+        dob_check=dob_check,
+        sex=sex,
+        expiry=expiry,
+        expiry_check=expiry_check,
+        composite_input=composite_input,
+        composite_check=composite_check,
+        personal_number=personal_number,
+        personal_check=personal_check,
+    )
+
+
+def parse_mrz(mrz_lines: list[str]) -> dict:
+    """Detect MRZ format (TD1, TD2, or TD3) and parse with ICAO 9303 validation."""
+    mrz_format = detect_mrz_format(mrz_lines)
+    if mrz_format == "TD1":
+        return parse_td1_mrz(mrz_lines)
+    if mrz_format == "TD2":
+        return parse_td2_mrz(mrz_lines)
+    return parse_td3_mrz(mrz_lines)
 
 
 def analyze_error_level(image_bytes: bytes, quality: int = 95) -> dict:
@@ -320,7 +614,7 @@ def analyze_error_level(image_bytes: bytes, quality: int = 95) -> dict:
 
     ela_image = ImageChops.difference(original, resaved)
     extrema = ela_image.getextrema()
-    max_diff = max(ex[1] for ex in extrema) or 1
+    max_diff = max(ex[1] if isinstance(ex, tuple) else ex for ex in extrema) or 1
 
     scale = 255.0 / max_diff
     ela_image = ImageEnhance.Brightness(ela_image).enhance(scale)
@@ -416,6 +710,14 @@ def _require_tesseract() -> None:
         )
 
 
+def _ocr_to_str(image: np.ndarray, config: str) -> str:
+    """Run Tesseract OCR and return text as a string."""
+    result = pytesseract.image_to_string(image, config=config)
+    if isinstance(result, bytes):
+        return result.decode("utf-8", errors="ignore")
+    return result if isinstance(result, str) else str(result)
+
+
 def _extract_mrz_lines(ocr_text: str) -> list[str]:
     lines = []
     for line in ocr_text.splitlines():
@@ -457,19 +759,22 @@ async def verify_passport_mrz(file: UploadFile = File(...)):
     _require_tesseract()
 
     roi_gray, roi_detected, deskew_angle = locate_and_deskew_mrz_roi(image)
-    raw_ocr_text = pytesseract.image_to_string(roi_gray, config=MRZ_OCR_CONFIG)
+    preprocessed_roi = preprocess_for_ocr(roi_gray)
+    raw_ocr_text = _ocr_to_str(preprocessed_roi, config=MRZ_OCR_CONFIG)
     mrz_lines = _extract_mrz_lines(raw_ocr_text)
 
-    # Fall back to full-image OCR if ROI extraction did not yield 2 MRZ lines
-    if len(mrz_lines) < 2 and roi_detected:
-        full_gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        h, w = full_gray.shape
-        if w < OCR_TARGET_MIN_WIDTH:
-            full_gray = cv2.resize(
-                full_gray, (OCR_TARGET_MIN_WIDTH, int(h * (OCR_TARGET_MIN_WIDTH / w)))
-            )
-        raw_ocr_text = pytesseract.image_to_string(full_gray, config=MRZ_OCR_CONFIG)
-        mrz_lines = _extract_mrz_lines(raw_ocr_text)
+    # Fall back to full-image OCR if ROI extraction missed lines (including clipped 3-line TD1)
+    needs_fallback = len(mrz_lines) < 2 or (
+        len(mrz_lines) == 2 and all(len(line) <= 32 for line in mrz_lines)
+    )
+    if needs_fallback and roi_detected:
+        full_gray = _resize_to_min_width(_ensure_grayscale(image))
+        preprocessed_full = preprocess_for_ocr(full_gray)
+        fallback_ocr_text = _ocr_to_str(preprocessed_full, config=MRZ_OCR_CONFIG)
+        fallback_lines = _extract_mrz_lines(fallback_ocr_text)
+        if len(fallback_lines) >= len(mrz_lines):
+            raw_ocr_text = fallback_ocr_text
+            mrz_lines = fallback_lines
 
     if len(mrz_lines) < 2:
         return {
@@ -483,12 +788,13 @@ async def verify_passport_mrz(file: UploadFile = File(...)):
             "raw_text_detected": raw_ocr_text,
         }
 
-    parsed = parse_td3_mrz(mrz_lines)
+    parsed = parse_mrz(mrz_lines)
     overall_passed = parsed["mrz_passed"] and not ela_results["ela_tamper_detected"]
 
     return {
         "success": True,
         "document_mode": "mrz",
+        "mrz_format": parsed["mrz_format"],
         "mrz_roi_detected": roi_detected,
         "deskew_angle_deg": deskew_angle,
         "mrz_lines_detected": parsed["mrz_lines"],
@@ -510,14 +816,10 @@ async def verify_non_mrz_document(file: UploadFile = File(...)):
 
     _require_tesseract()
 
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    h, w = gray.shape
-    if w < OCR_TARGET_MIN_WIDTH:
-        gray = cv2.resize(
-            gray, (OCR_TARGET_MIN_WIDTH, int(h * (OCR_TARGET_MIN_WIDTH / w)))
-        )
+    gray = _resize_to_min_width(_ensure_grayscale(image))
+    preprocessed = preprocess_for_ocr(gray)
 
-    raw_ocr_text = pytesseract.image_to_string(gray, config=NON_MRZ_OCR_CONFIG)
+    raw_ocr_text = _ocr_to_str(preprocessed, config=NON_MRZ_OCR_CONFIG)
     extracted = extract_non_mrz_fields(raw_ocr_text)
 
     has_text = extracted["line_count"] > 0

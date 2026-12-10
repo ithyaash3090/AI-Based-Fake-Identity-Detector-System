@@ -264,3 +264,269 @@ def test_compare_document_face_passes_cropped_portrait_to_arcface():
         )
     assert res_mismatch["matched"] is False
     assert "mismatch" in res_mismatch["message"].lower()
+
+
+def test_detect_mrz_format_td1_td2_td3_and_noisy_headers():
+    td1_lines = [
+        "I<UTOD231458907<<<<<<<<<<<<<<<",
+        "7408122F1204159UTO<<<<<<<<<<<6",
+        "ERIKSSON<<ANNA<MARIA<<<<<<<<<<",
+    ]
+    td2_lines = [
+        "I<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<",
+        "D231458907UTO7408122F1204159<<<<<<<6",
+    ]
+    td3_lines = [
+        "P<INDDEMO<<NAME<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<",
+        "J1234567<9IND9001011M3001019<<<<<<<<<<<<<<02",
+    ]
+
+    assert main.detect_mrz_format(td1_lines) == "TD1"
+    assert main.detect_mrz_format(td2_lines) == "TD2"
+    assert main.detect_mrz_format(td3_lines) == "TD3"
+
+    # A noisy extra line above a 2-line TD3/TD2 or 3-line TD1 must not skew format detection
+    noisy = "NOISY<HEADER<LINE<<<<<<"
+    assert main.detect_mrz_format([noisy] + td3_lines) == "TD3"
+    assert main.detect_mrz_format([noisy] + td2_lines) == "TD2"
+    assert main.detect_mrz_format([noisy] + td1_lines) == "TD1"
+
+
+def test_td1_mrz_parsing_checksums_and_ocr_recovery():
+    l1 = "I<UTOD231458907<<<<<<<<<<<<<<<"
+    l2 = "7408122F1204159UTO<<<<<<<<<<<6"
+    l3 = "ERIKSSON<<ANNA<MARIA<<<<<<<<<<"
+    parsed = main.parse_mrz([l1, l2, l3])
+
+    assert parsed["mrz_format"] == "TD1"
+    assert parsed["mrz_passed"] is True
+    assert parsed["mrz_validation_results"]["document_number_checksum"] == "PASS"
+    assert parsed["mrz_validation_results"]["dob_checksum"] == "PASS"
+    assert parsed["mrz_validation_results"]["expiry_checksum"] == "PASS"
+    assert parsed["mrz_validation_results"]["composite_checksum"] == "PASS"
+    assert parsed["mrz_validation_results"]["personal_number_checksum"] == "N/A"
+    assert parsed["extracted_fields"]["document_type"] == "I"
+    assert parsed["extracted_fields"]["issuing_country"] == "UTO"
+    assert parsed["extracted_fields"]["document_number"] == "D23145890"
+    assert parsed["extracted_fields"]["date_of_birth"] == "740812"
+    assert parsed["extracted_fields"]["sex"] == "F"
+    assert parsed["extracted_fields"]["expiration_date"] == "120415"
+    assert parsed["extracted_fields"]["nationality"] == "UTO"
+    assert parsed["extracted_fields"]["surname"] == "ERIKSSON"
+    assert parsed["extracted_fields"]["given_names"] == "ANNA MARIA"
+
+    # OCR confusion recovery (0/O and 1/I in alpha/numeric fields)
+    noisy_td1 = [
+        "1<UT0D231458907<<<<<<<<<<<<<<<",
+        "74O8122F12O4159UT0<<<<<<<<<<<6",
+        "ER1KSS0N<<ANNA<MAR1A<<<<<<<<<<",
+    ]
+    recovered = main.parse_td1_mrz(noisy_td1)
+    assert recovered["mrz_passed"] is True
+    assert recovered["extracted_fields"]["issuing_country"] == "UTO"
+    assert recovered["extracted_fields"]["nationality"] == "UTO"
+    assert recovered["extracted_fields"]["date_of_birth"] == "740812"
+    assert recovered["extracted_fields"]["surname"] == "ERIKSSON"
+    assert recovered["extracted_fields"]["given_names"] == "ANNA MARIA"
+
+    # Tampered TD1 document number fails checksum
+    tampered = ["I<UTOD231458997<<<<<<<<<<<<<<<", l2, l3]
+    failed = main.parse_td1_mrz(tampered)
+    assert failed["mrz_passed"] is False
+    assert failed["mrz_validation_results"]["mrz_checksum_status"] == "CHECKSUM FAILED"
+
+
+def test_td1_extended_document_number():
+    ext_doc = "D2314589012"
+    ext_check = str(main.calculate_icao_check_digit(ext_doc))
+    l1 = f"I<UTOD23145890<12{ext_check}" + "<" * 12
+    l2 = "7408122F1204159UTO<<<<<<<<<<<0"
+    l3 = "ERIKSSON<<ANNA<MARIA<<<<<<<<<<"
+    parsed = main.parse_td1_mrz([l1, l2, l3])
+    assert parsed["extracted_fields"]["document_number"] == ext_doc
+    assert parsed["mrz_validation_results"]["document_number_checksum"] == "PASS"
+
+
+def test_td2_mrz_parsing_checksums_and_ocr_recovery():
+    l1 = "I<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<"
+    l2 = "D231458907UTO7408122F1204159<<<<<<<6"
+    parsed = main.parse_mrz([l1, l2])
+
+    assert parsed["mrz_format"] == "TD2"
+    assert parsed["mrz_passed"] is True
+    assert parsed["mrz_validation_results"]["document_number_checksum"] == "PASS"
+    assert parsed["mrz_validation_results"]["dob_checksum"] == "PASS"
+    assert parsed["mrz_validation_results"]["expiry_checksum"] == "PASS"
+    assert parsed["mrz_validation_results"]["composite_checksum"] == "PASS"
+    assert parsed["mrz_validation_results"]["personal_number_checksum"] == "N/A"
+    assert parsed["extracted_fields"]["document_type"] == "I"
+    assert parsed["extracted_fields"]["issuing_country"] == "UTO"
+    assert parsed["extracted_fields"]["surname"] == "ERIKSSON"
+    assert parsed["extracted_fields"]["given_names"] == "ANNA MARIA"
+    assert parsed["extracted_fields"]["document_number"] == "D23145890"
+    assert parsed["extracted_fields"]["nationality"] == "UTO"
+    assert parsed["extracted_fields"]["date_of_birth"] == "740812"
+    assert parsed["extracted_fields"]["sex"] == "F"
+    assert parsed["extracted_fields"]["expiration_date"] == "120415"
+
+    # OCR confusion recovery and tampered checksum failure
+    noisy_td2 = [
+        "1<UT0ER1KSS0N<<ANNA<MAR1A<<<<<<<<<<<",
+        "D231458907UT074O8122F12O4159<<<<<<<6",
+    ]
+    recovered = main.parse_td2_mrz(noisy_td2)
+    assert recovered["mrz_passed"] is True
+    assert recovered["extracted_fields"]["surname"] == "ERIKSSON"
+
+    tampered = [l1, "D231458997UTO7408122F1204159<<<<<<<6"]
+    failed = main.parse_td2_mrz(tampered)
+    assert failed["mrz_passed"] is False
+    assert failed["mrz_validation_results"]["mrz_checksum_status"] == "CHECKSUM FAILED"
+
+
+def test_verify_mrz_endpoint_supports_td1_and_td2():
+    png_bytes = _make_png_bytes(1000, 600)
+
+    td1_ocr = (
+        "I<UTOD231458907<<<<<<<<<<<<<<<\n"
+        "7408122F1204159UTO<<<<<<<<<<<6\n"
+        "ERIKSSON<<ANNA<MARIA<<<<<<<<<<\n"
+    )
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string", return_value=td1_ocr
+    ):
+        res_td1 = client.post(
+            "/api/v1/verify-mrz",
+            files={"file": ("id_td1.png", png_bytes, "image/png")},
+        )
+    assert res_td1.status_code == 200
+    body_td1 = res_td1.json()
+    assert body_td1["success"] is True
+    assert body_td1["mrz_format"] == "TD1"
+    assert body_td1["mrz_validation_results"]["mrz_checksum_status"] == "VALID"
+    assert body_td1["overall_document_integrity"] == "PASS"
+
+    td2_ocr = (
+        "I<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<\n"
+        "D231458907UTO7408122F1204159<<<<<<<6\n"
+    )
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string", return_value=td2_ocr
+    ):
+        res_td2 = client.post(
+            "/api/v1/verify-mrz",
+            files={"file": ("travel_td2.png", png_bytes, "image/png")},
+        )
+    assert res_td2.status_code == 200
+    body_td2 = res_td2.json()
+    assert body_td2["success"] is True
+    assert body_td2["mrz_format"] == "TD2"
+    assert body_td2["mrz_validation_results"]["mrz_checksum_status"] == "VALID"
+    assert body_td2["overall_document_integrity"] == "PASS"
+
+    # Clipped TD1 ROI (only 2 short lines) triggers full-image fallback to recover 3 lines
+    tilted_bytes = cv2.imencode(".png", _make_tilted_passport_image(4.0))[1].tobytes()
+    partial_roi_ocr = (
+        "7408122F1204159UTO<<<<<<<<<<<6\n"
+        "ERIKSSON<<ANNA<MARIA<<<<<<<<<<\n"
+    )
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string", side_effect=[partial_roi_ocr, td1_ocr]
+    ) as mock_ocr:
+        res_fallback = client.post(
+            "/api/v1/verify-mrz",
+            files={"file": ("clipped_td1.png", tilted_bytes, "image/png")},
+        )
+    assert res_fallback.status_code == 200
+    assert mock_ocr.call_count == 2
+    assert res_fallback.json()["mrz_format"] == "TD1"
+    assert res_fallback.json()["mrz_validation_results"]["mrz_checksum_status"] == "VALID"
+
+
+def test_preprocess_for_ocr_output_properties():
+    low_contrast = np.full((300, 600, 3), 150, dtype=np.uint8)
+    cv2.putText(
+        low_contrast,
+        "PASSPORT 12345",
+        (40, 160),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.0,
+        (115, 115, 115),
+        2,
+    )
+
+    binary = main.preprocess_for_ocr(low_contrast)
+    assert binary.shape == (300, 600)
+    assert binary.dtype == np.uint8
+    assert set(np.unique(binary).tolist()).issubset({0, 255})
+
+    gray_input = cv2.cvtColor(low_contrast, cv2.COLOR_BGR2GRAY)
+    denoised = main.preprocess_for_ocr(gray_input, apply_threshold=False)
+    assert denoised.shape == (300, 600)
+    assert denoised.dtype == np.uint8
+    assert int(denoised.max()) - int(denoised.min()) > int(gray_input.max()) - int(gray_input.min())
+
+
+def test_preprocess_for_ocr_uneven_lighting_and_noise():
+    base = np.ones((200, 800), dtype=np.uint8) * 255
+    cv2.putText(base, "LEFT SHADOW", (40, 110), cv2.FONT_HERSHEY_SIMPLEX, 1.0, 0, 3)
+    cv2.putText(base, "RIGHT BRIGHT", (450, 110), cv2.FONT_HERSHEY_SIMPLEX, 1.0, 0, 3)
+
+    # Darken left side significantly compared to right side and add sensor noise
+    gradient = np.linspace(0.30, 1.0, 800, dtype=np.float32)[None, :]
+    rng = np.random.default_rng(7)
+    noisy = np.clip(
+        base.astype(np.float32) * gradient + rng.normal(0.0, 8.0, size=base.shape),
+        0,
+        255,
+    ).astype(np.uint8)
+
+    result = main.preprocess_for_ocr(noisy)
+    left_band = result[70:130, 35:320]
+    right_band = result[70:130, 445:740]
+
+    # Both shadowed and bright text regions must retain dark strokes and bright background
+    assert 0.02 < float(np.mean(left_band == 0)) < 0.45
+    assert 0.02 < float(np.mean(right_band == 0)) < 0.45
+
+
+def test_preprocess_for_ocr_edge_cases():
+    blank_white = np.ones((120, 240, 3), dtype=np.uint8) * 255
+    processed_blank = main.preprocess_for_ocr(blank_white)
+    assert processed_blank.shape == (120, 240)
+    assert np.all(processed_blank == 255)
+
+    try:
+        main.preprocess_for_ocr(np.array([], dtype=np.uint8))
+        assert False, "Expected ValueError for empty image"
+    except ValueError:
+        pass
+
+
+def test_endpoints_apply_ocr_preprocessing():
+    png_bytes = _make_png_bytes(1000, 600)
+    mock_mrz = (
+        "P<INDDEMO<<NAME<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<\n"
+        "J1234567<9IND9001011M3001019<<<<<<<<<<<<<<02\n"
+    )
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.preprocess_for_ocr", wraps=main.preprocess_for_ocr
+    ) as spy_prep, patch("main.pytesseract.image_to_string", return_value=mock_mrz):
+        res_mrz = client.post(
+            "/api/v1/verify-mrz",
+            files={"file": ("passport.png", png_bytes, "image/png")},
+        )
+        assert res_mrz.status_code == 200
+        assert spy_prep.call_count >= 1
+
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.preprocess_for_ocr", wraps=main.preprocess_for_ocr
+    ) as spy_prep, patch(
+        "main.pytesseract.image_to_string", return_value="ID NUMBER: ID98765432"
+    ):
+        res_non = client.post(
+            "/api/v1/verify-non-mrz",
+            files={"file": ("id.png", png_bytes, "image/png")},
+        )
+        assert res_non.status_code == 200
+        assert spy_prep.call_count == 1
