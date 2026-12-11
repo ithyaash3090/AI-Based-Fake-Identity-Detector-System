@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import main
 import face_utils
+from scripts import baseline_eval
 
 client = TestClient(main.app)
 
@@ -530,3 +531,60 @@ def test_endpoints_apply_ocr_preprocessing():
         )
         assert res_non.status_code == 200
         assert spy_prep.call_count == 1
+
+
+def test_baseline_eval_mrz_and_report(tmp_path):
+    cases = baseline_eval.build_default_mrz_cases()
+    assert len(cases) == 5
+
+    # Test with mocked live Tesseract OCR returning each case's ground-truth MRZ lines
+    mock_outputs = ["\n".join(c["ground_truth_lines"]) for c in cases]
+    with patch("main.pytesseract.image_to_string", side_effect=mock_outputs):
+        mrz_summary = baseline_eval.evaluate_mrz_cases(cases, use_live_ocr=True)
+
+    assert mrz_summary["total_cases"] == 5
+    assert mrz_summary["overall_field_accuracy_pct"] == 100.0
+    assert mrz_summary["format_accuracy_pct"] == 100.0
+    assert mrz_summary["checksum_pass_rate_pct"] == 100.0
+
+    # Test offline-ocr baseline mode + JSON export
+    out_json = tmp_path / "baseline.json"
+    with patch("main.configure_tesseract", return_value=None):
+        report, code = baseline_eval.run_baseline(offline_ocr=True, json_out=out_json)
+    assert code == 0
+    assert out_json.is_file()
+    assert report["mrz"]["checksum_pass_rate_pct"] == 100.0
+    assert report["face"]["no_face_guard_accuracy_pct"] == 100.0
+    assert report["face"]["arcface_match_accuracy_pct"] is None
+
+
+def test_baseline_eval_face_cases_and_manifest(tmp_path):
+    doc_img = np.ones((600, 1000, 3), dtype=np.uint8) * 255
+    ref_img = np.ones((300, 300, 3), dtype=np.uint8) * 200
+    doc_file = tmp_path / "doc.png"
+    ref_file = tmp_path / "ref.png"
+    cv2.imwrite(str(doc_file), doc_img)
+    cv2.imwrite(str(ref_file), ref_img)
+
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        (
+            '{"mrz_cases": [], "face_cases": ['
+            '{"name": "pair1", "doc_path": "doc.png", "ref_path": "ref.png", '
+            '"expect_face_found": true, "expected_match": true}'
+            "]}"
+        ),
+        encoding="utf-8",
+    )
+    mrz_cases, face_cases = baseline_eval.load_manifest_cases(manifest)
+    assert mrz_cases == []
+    assert len(face_cases) == 1
+
+    with patch("face_utils._detect_boxes", return_value=[(100, 100, 120, 120)]):
+        face_summary = baseline_eval.evaluate_face_cases(
+            face_cases,
+            verify_fn_override=lambda **kwargs: {"verified": True, "distance": 0.28},
+        )
+    assert face_summary["face_detection_accuracy_pct"] == 100.0
+    assert face_summary["arcface_evaluated_cases"] == 1
+    assert face_summary["arcface_match_accuracy_pct"] == 100.0
