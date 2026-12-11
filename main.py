@@ -7,8 +7,10 @@ from typing import Optional
 import cv2
 import numpy as np
 import pytesseract
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from PIL import Image, ImageChops, ImageEnhance
+
+from mrz_validation import validate_mrz_country_code, validate_mrz_dates
 
 # Tuned Tesseract OCR defaults for ICAO 9303 MRZ recognition (Issue #16):
 # PSM 6 assumes a uniform block of text (2-3 MRZ lines) with OEM 3 LSTM+Legacy.
@@ -326,8 +328,9 @@ def _build_mrz_result(
     composite_check: str,
     personal_number: Optional[str] = None,
     personal_check: Optional[str] = None,
+    strict_composite: bool = False,
 ) -> dict:
-    """Validate ICAO 9303 check digits and build a unified MRZ response payload."""
+    """Validate ICAO 9303 check digits, country codes, and dates; build MRZ payload."""
     calc_num_check = str(calculate_icao_check_digit(doc_num_for_checksum))
     calc_dob_check = str(calculate_icao_check_digit(dob))
     calc_exp_check = str(calculate_icao_check_digit(expiry))
@@ -351,7 +354,16 @@ def _build_mrz_result(
     else:
         personal_status = "N/A"
 
-    core_valid = num_valid and dob_valid and exp_valid
+    core_valid = (
+        num_valid
+        and dob_valid
+        and exp_valid
+        and (composite_valid if strict_composite else True)
+    )
+
+    issuing_country_valid = validate_mrz_country_code(issuing_country)
+    nationality_valid = validate_mrz_country_code(nationality)
+    date_validation = validate_mrz_dates(dob, expiry)
 
     return {
         "mrz_format": mrz_format,
@@ -381,8 +393,11 @@ def _build_mrz_result(
             "composite_checksum": _format_checksum_result(
                 composite_valid, calc_composite_check, composite_check
             ),
+            "issuing_country_valid": issuing_country_valid,
+            "nationality_valid": nationality_valid,
             "mrz_checksum_status": "VALID" if core_valid else "CHECKSUM FAILED",
         },
+        "date_validation": date_validation,
         "mrz_passed": core_valid,
     }
 
@@ -410,7 +425,7 @@ def detect_mrz_format(mrz_lines: list[str]) -> str:
     return "TD3"
 
 
-def parse_td1_mrz(mrz_lines: list[str]) -> dict:
+def parse_td1_mrz(mrz_lines: list[str], *, strict_composite: bool = False) -> dict:
     """Parse three-line TD1 ID card MRZ (3x30) and validate ICAO 9303 check digits."""
     if len(mrz_lines) < 3:
         raise ValueError("TD1 MRZ parsing requires 3 lines.")
@@ -471,10 +486,11 @@ def parse_td1_mrz(mrz_lines: list[str]) -> dict:
         expiry_check=expiry_check,
         composite_input=composite_input,
         composite_check=composite_check,
+        strict_composite=strict_composite,
     )
 
 
-def parse_td2_mrz(mrz_lines: list[str]) -> dict:
+def parse_td2_mrz(mrz_lines: list[str], *, strict_composite: bool = False) -> dict:
     """Parse two-line TD2 travel document MRZ (2x36) and validate ICAO 9303 check digits."""
     if len(mrz_lines) < 2:
         raise ValueError("TD2 MRZ parsing requires 2 lines.")
@@ -531,10 +547,11 @@ def parse_td2_mrz(mrz_lines: list[str]) -> dict:
         expiry_check=expiry_check,
         composite_input=composite_input,
         composite_check=composite_check,
+        strict_composite=strict_composite,
     )
 
 
-def parse_td3_mrz(mrz_lines: list[str]) -> dict:
+def parse_td3_mrz(mrz_lines: list[str], *, strict_composite: bool = False) -> dict:
     """Parse two-line TD3 passport MRZ (2x44) and validate ICAO 9303 check digits."""
     if len(mrz_lines) < 2:
         raise ValueError("TD3 MRZ parsing requires 2 lines.")
@@ -590,17 +607,18 @@ def parse_td3_mrz(mrz_lines: list[str]) -> dict:
         composite_check=composite_check,
         personal_number=personal_number,
         personal_check=personal_check,
+        strict_composite=strict_composite,
     )
 
 
-def parse_mrz(mrz_lines: list[str]) -> dict:
+def parse_mrz(mrz_lines: list[str], *, strict_composite: bool = False) -> dict:
     """Detect MRZ format (TD1, TD2, or TD3) and parse with ICAO 9303 validation."""
     mrz_format = detect_mrz_format(mrz_lines)
     if mrz_format == "TD1":
-        return parse_td1_mrz(mrz_lines)
+        return parse_td1_mrz(mrz_lines, strict_composite=strict_composite)
     if mrz_format == "TD2":
-        return parse_td2_mrz(mrz_lines)
-    return parse_td3_mrz(mrz_lines)
+        return parse_td2_mrz(mrz_lines, strict_composite=strict_composite)
+    return parse_td3_mrz(mrz_lines, strict_composite=strict_composite)
 
 
 def analyze_error_level(image_bytes: bytes, quality: int = 95) -> dict:
@@ -719,11 +737,28 @@ def _ocr_to_str(image: np.ndarray, config: str) -> str:
 
 
 def _extract_mrz_lines(ocr_text: str) -> list[str]:
-    lines = []
-    for line in ocr_text.splitlines():
-        cleaned = re.sub(r"[^A-Z0-9<]", "", line.strip().upper())
-        if "<" in cleaned and len(cleaned) >= 20:
+    """Clean OCR output into MRZ candidate lines, splitting merged lines and trimming border noise."""
+    lines: list[str] = []
+    for raw_line in ocr_text.splitlines():
+        cleaned = re.sub(r"[^A-Z0-9<]", "", raw_line.strip().upper())
+        if "<" not in cleaned or len(cleaned) < 20:
+            continue
+
+        # Trim 1-2 stray border characters before standard MRZ header markers (P<, I<, A<, C<, V<)
+        header_match = re.match(r"^[A-Z0-9]{1,2}([PIACV]<[A-Z0-9<]{18,})$", cleaned)
+        if header_match:
+            cleaned = header_match.group(1)
+
+        # Split accidentally merged 2-line TD3 (84-88 chars), 2-line TD2 (70-74 chars), or 3-line TD1 (89-93 chars)
+        if 89 <= len(cleaned) <= 93 and cleaned.startswith(("I<", "A<", "C<")):
+            lines.extend([cleaned[0:30], cleaned[30:60], cleaned[60:90]])
+        elif 84 <= len(cleaned) <= 92:
+            lines.extend([cleaned[0:44], cleaned[44:88]])
+        elif 70 <= len(cleaned) <= 76:
+            lines.extend([cleaned[0:36], cleaned[36:72]])
+        else:
             lines.append(cleaned)
+
     return lines
 
 
@@ -749,7 +784,11 @@ def health_check():
 
 
 @app.post("/api/v1/verify-mrz")
-async def verify_passport_mrz(file: UploadFile = File(...)):
+async def verify_passport_mrz(
+    file: UploadFile = File(...),
+    flag_expired: bool = Query(default=False),
+    strict_composite: bool = Query(default=False),
+):
     """Extract passport MRZ (with ROI deskewing), verify ICAO 9303 check digits, and run ELA."""
     contents = await file.read()
     image = _decode_image_or_400(contents)
@@ -788,8 +827,15 @@ async def verify_passport_mrz(file: UploadFile = File(...)):
             "raw_text_detected": raw_ocr_text,
         }
 
-    parsed = parse_mrz(mrz_lines)
-    overall_passed = parsed["mrz_passed"] and not ela_results["ela_tamper_detected"]
+    parsed = parse_mrz(mrz_lines, strict_composite=strict_composite)
+    date_val = parsed["date_validation"]
+    expiry_ok = True if not flag_expired else not date_val["is_expired"]
+    overall_passed = (
+        parsed["mrz_passed"]
+        and not ela_results["ela_tamper_detected"]
+        and date_val["dates_syntactically_valid"]
+        and expiry_ok
+    )
 
     return {
         "success": True,
@@ -800,6 +846,7 @@ async def verify_passport_mrz(file: UploadFile = File(...)):
         "mrz_lines_detected": parsed["mrz_lines"],
         "extracted_fields": parsed["extracted_fields"],
         "mrz_validation_results": parsed["mrz_validation_results"],
+        "date_validation": date_val,
         "image_quality": quality_results,
         "ela_image_forensics": ela_results,
         "overall_document_integrity": "PASS" if overall_passed else "FLAGGED",

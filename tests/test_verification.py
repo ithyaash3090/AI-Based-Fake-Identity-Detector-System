@@ -588,3 +588,111 @@ def test_baseline_eval_face_cases_and_manifest(tmp_path):
     assert face_summary["face_detection_accuracy_pct"] == 100.0
     assert face_summary["arcface_evaluated_cases"] == 1
     assert face_summary["arcface_match_accuracy_pct"] == 100.0
+
+
+def test_iso_country_code_validation():
+    import mrz_validation
+
+    assert mrz_validation.validate_mrz_country_code("IND") is True
+    assert mrz_validation.validate_mrz_country_code("USA") is True
+    assert mrz_validation.validate_mrz_country_code("UTO") is True
+    assert mrz_validation.validate_mrz_country_code("XXX") is True
+    assert mrz_validation.validate_mrz_country_code("ZZZ") is False
+    assert mrz_validation.validate_mrz_country_code("") is False
+
+    parsed = main.parse_td3_mrz(
+        [
+            "P<ZZZDEMO<<NAME<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<",
+            "J1234567<9ZZZ9001011M3001019<<<<<<<<<<<<<<02",
+        ]
+    )
+    assert parsed["mrz_validation_results"]["issuing_country_valid"] is False
+    assert parsed["mrz_validation_results"]["nationality_valid"] is False
+
+
+def test_mrz_date_sanity_and_expiry_checks():
+    from datetime import date
+    import mrz_validation
+
+    ref = date(2026, 12, 11)
+    valid = mrz_validation.validate_mrz_dates("900101", "300101", reference_date=ref)
+    assert valid["dob_iso"] == "1990-01-01"
+    assert valid["expiration_iso"] == "2030-01-01"
+    assert valid["date_status"] == "VALID"
+    assert valid["is_expired"] is False
+
+    expired = mrz_validation.validate_mrz_dates("740812", "120415", reference_date=ref)
+    assert expired["is_expired"] is True
+    assert expired["date_status"] == "EXPIRED"
+    assert expired["dates_syntactically_valid"] is True
+
+    bad_calendar = mrz_validation.validate_mrz_dates("901332", "300101", reference_date=ref)
+    assert bad_calendar["dates_syntactically_valid"] is False
+    assert bad_calendar["date_status"] == "INVALID"
+
+    # Endpoint flags expired document when flag_expired=true
+    png_bytes = _make_png_bytes(1000, 600)
+    expired_td1 = (
+        "I<UTOD231458907<<<<<<<<<<<<<<<\n"
+        "7408122F1204159UTO<<<<<<<<<<<6\n"
+        "ERIKSSON<<ANNA<MARIA<<<<<<<<<<\n"
+    )
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string", return_value=expired_td1
+    ):
+        res_flagged = client.post(
+            "/api/v1/verify-mrz?flag_expired=true",
+            files={"file": ("expired.png", png_bytes, "image/png")},
+        )
+    assert res_flagged.status_code == 200
+    assert res_flagged.json()["date_validation"]["is_expired"] is True
+    assert res_flagged.json()["overall_document_integrity"] == "FLAGGED"
+
+
+def test_composite_check_digit_strict_and_lenient():
+    # Valid TD3 except last digit (composite check digit) tampered from 2 -> 9
+    tampered_composite = [
+        "P<INDDEMO<<NAME<<<<<<<<<<<<<<<<<<<<<<<<<<<<<",
+        "J1234567<9IND9001011M3001019<<<<<<<<<<<<<<09",
+    ]
+    strict_res = main.parse_td3_mrz(tampered_composite, strict_composite=True)
+    assert strict_res["mrz_passed"] is False
+    assert strict_res["mrz_validation_results"]["mrz_checksum_status"] == "CHECKSUM FAILED"
+    assert strict_res["mrz_validation_results"]["composite_checksum"].startswith("FAIL")
+
+    lenient_res = main.parse_td3_mrz(tampered_composite, strict_composite=False)
+    assert lenient_res["mrz_passed"] is True
+
+    png_bytes = _make_png_bytes(1000, 600)
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string",
+        return_value="\n".join(tampered_composite),
+    ):
+        res_strict = client.post(
+            "/api/v1/verify-mrz?strict_composite=true",
+            files={"file": ("tampered.png", png_bytes, "image/png")},
+        )
+    assert res_strict.status_code == 200
+    assert res_strict.json()["mrz_validation_results"]["mrz_checksum_status"] == "CHECKSUM FAILED"
+    assert res_strict.json()["overall_document_integrity"] == "FLAGGED"
+
+
+def test_extract_mrz_lines_handles_merged_and_noisy_borders():
+    merged_td3 = (
+        "P<INDDEMO<<NAME<<<<<<<<<<<<<<<<<<<<<<<<<<<<<"
+        "J1234567<9IND9001011M3001019<<<<<<<<<<<<<<02"
+    )
+    noisy_ocr = f"XX{merged_td3}\n"
+    extracted = main._extract_mrz_lines(noisy_ocr)
+    assert len(extracted) == 2
+    assert extracted[0] == "P<INDDEMO<<NAME<<<<<<<<<<<<<<<<<<<<<<<<<<<<<"
+    assert extracted[1] == "J1234567<9IND9001011M3001019<<<<<<<<<<<<<<02"
+
+    merged_td2 = (
+        "I<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<"
+        "D231458907UTO7408122F1204159<<<<<<<6"
+    )
+    extracted_td2 = main._extract_mrz_lines(merged_td2)
+    assert len(extracted_td2) == 2
+    assert len(extracted_td2[0]) == 36
+    assert len(extracted_td2[1]) == 36
