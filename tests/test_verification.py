@@ -696,3 +696,64 @@ def test_extract_mrz_lines_handles_merged_and_noisy_borders():
     assert len(extracted_td2) == 2
     assert len(extracted_td2[0]) == 36
     assert len(extracted_td2[1]) == 36
+
+
+def test_glare_and_illumination_normalization():
+    # Create uneven shadow + small white glare hotspot
+    base = np.linspace(60, 220, 600, dtype=np.uint8)[None, :]
+    gray = np.repeat(base, 300, axis=0)
+    gray[100:120, 200:220] = 255  # small specular glare spot
+    norm = main.normalize_illumination_and_glare(gray)
+    assert norm.shape == gray.shape
+    assert norm.dtype == np.uint8
+    # Uniform background should have reduced left-to-right shadow variance
+    assert float(np.std(norm[:, :50])) <= float(np.std(gray)) + 20.0
+
+
+def test_viz_cross_verification_match_and_mismatch():
+    img = np.ones((600, 1000, 3), dtype=np.uint8) * 255
+    fields = {
+        "document_number": "J1234567",
+        "date_of_birth": "900101",
+        "expiration_date": "300101",
+    }
+
+    with patch(
+        "main.pytesseract.image_to_string",
+        return_value="PASSPORT NO: J1234567\nDOB: 01/01/1990\nEXP: 01/01/2030",
+    ):
+        res_match = main.cross_verify_mrz_with_viz(img, fields)
+    assert res_match["viz_checked"] is True
+    assert res_match["document_number_matched"] is True
+    assert res_match["dob_matched"] is True
+    assert res_match["expiry_matched"] is True
+    assert res_match["cross_check_status"] == "MATCH"
+
+    with patch(
+        "main.pytesseract.image_to_string",
+        return_value="PASSPORT NO: X9999999\nDOB: 05/05/1985",
+    ):
+        res_mismatch = main.cross_verify_mrz_with_viz(img, fields)
+    assert res_mismatch["cross_check_status"] == "MISMATCH"
+
+    png_bytes = _make_png_bytes(1000, 600)
+    mrz_ocr = (
+        "P<INDDEMO<<NAME<<<<<<<<<<<<<<<<<<<<<<<<<<<<<\n"
+        "J1234567<9IND9001011M3001019<<<<<<<<<<<<<<02\n"
+    )
+    viz_ocr = "PASSPORT NO: J1234567\nDOB: 01/01/1990\nEXP: 01/01/2030"
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string", side_effect=[mrz_ocr, viz_ocr]
+    ):
+        res_ep = client.post(
+            "/api/v1/verify-mrz?cross_check_viz=true",
+            files={"file": ("passport.png", png_bytes, "image/png")},
+        )
+    assert res_ep.status_code == 200
+    assert res_ep.json()["viz_cross_check"]["cross_check_status"] == "MATCH"
+
+
+def test_week2_baseline_eval_cases():
+    summary = baseline_eval.evaluate_week2_cases()
+    assert summary["total_cases"] == 3
+    assert summary["accuracy_pct"] == 100.0

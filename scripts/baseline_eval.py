@@ -476,6 +476,87 @@ def format_baseline_report(mrz_summary: dict[str, Any], face_summary: dict[str, 
     return "\n".join(lines)
 
 
+def build_week2_validation_cases() -> list[dict[str, Any]]:
+    """Build Week 2 cases covering ISO country checks, expiry status, and tilted scans."""
+    return [
+        {
+            "name": "td3_valid_country_and_expiry",
+            "lines": [
+                "P<INDDEMO<<NAME<<<<<<<<<<<<<<<<<<<<<<<<<<<<<",
+                "J1234567<9IND9001011M3001019<<<<<<<<<<<<<<02",
+            ],
+            "image": _render_mrz_image(
+                [
+                    "P<INDDEMO<<NAME<<<<<<<<<<<<<<<<<<<<<<<<<<<<<",
+                    "J1234567<9IND9001011M3001019<<<<<<<<<<<<<<02",
+                ],
+                angle_deg=7.0,
+            ),
+            "expect_country_valid": True,
+            "expect_expired": False,
+            "expect_roi_detected": True,
+        },
+        {
+            "name": "td1_expired_document",
+            "lines": [
+                "I<UTOD231458907<<<<<<<<<<<<<<<",
+                "7408122F1204159UTO<<<<<<<<<<<6",
+                "ERIKSSON<<ANNA<MARIA<<<<<<<<<<",
+            ],
+            "image": _render_mrz_image(
+                [
+                    "I<UTOD231458907<<<<<<<<<<<<<<<",
+                    "7408122F1204159UTO<<<<<<<<<<<6",
+                    "ERIKSSON<<ANNA<MARIA<<<<<<<<<<",
+                ]
+            ),
+            "expect_country_valid": True,
+            "expect_expired": True,
+            "expect_roi_detected": True,
+        },
+        {
+            "name": "td3_invalid_country_code",
+            "lines": [
+                "P<ZZZDEMO<<NAME<<<<<<<<<<<<<<<<<<<<<<<<<<<<<",
+                "J1234567<9ZZZ9001011M3001019<<<<<<<<<<<<<<02",
+            ],
+            "image": _render_mrz_image(
+                [
+                    "P<ZZZDEMO<<NAME<<<<<<<<<<<<<<<<<<<<<<<<<<<<<",
+                    "J1234567<9ZZZ9001011M3001019<<<<<<<<<<<<<<02",
+                ]
+            ),
+            "expect_country_valid": False,
+            "expect_expired": False,
+            "expect_roi_detected": True,
+        },
+    ]
+
+
+def evaluate_week2_cases(cases: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+    """Evaluate Week 2 country, expiry, and tilted-ROI checks."""
+    eval_cases = cases if cases is not None else build_week2_validation_cases()
+    passed = 0
+    for case in eval_cases:
+        parsed = main.parse_mrz(case["lines"])
+        _, roi_detected, _ = main.locate_and_deskew_mrz_roi(case["image"])
+        country_ok = (
+            parsed["mrz_validation_results"]["issuing_country_valid"]
+            and parsed["mrz_validation_results"]["nationality_valid"]
+        )
+        expired = parsed["date_validation"]["is_expired"]
+        if (
+            country_ok == case["expect_country_valid"]
+            and expired == case["expect_expired"]
+            and roi_detected == case["expect_roi_detected"]
+        ):
+            passed += 1
+
+    total = len(eval_cases)
+    acc = round((passed / total) * 100.0, 2) if total else 0.0
+    return {"total_cases": total, "passed_cases": passed, "accuracy_pct": acc}
+
+
 def run_baseline(
     dataset_path: Optional[Path] = None,
     *,
@@ -499,7 +580,8 @@ def run_baseline(
 
     mrz_summary = evaluate_mrz_cases(mrz_cases, use_live_ocr=use_live_ocr)
     face_summary = evaluate_face_cases(face_cases)
-    report_dict = {"mrz": mrz_summary, "face": face_summary}
+    week2_summary = evaluate_week2_cases()
+    report_dict = {"mrz": mrz_summary, "face": face_summary, "week2": week2_summary}
 
     print(format_baseline_report(mrz_summary, face_summary))
     if json_out is not None:
