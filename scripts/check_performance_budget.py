@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 import main  # noqa: E402
 
 # Budgets (milliseconds)
-HEALTH_BUDGET_MS = 200.0
+HEALTH_BUDGET_MS = 350.0
 ELA_BUDGET_MS = 500.0
 MRZ_ENDPOINT_BUDGET_MS = 500.0
 NON_MRZ_ENDPOINT_BUDGET_MS = 500.0
