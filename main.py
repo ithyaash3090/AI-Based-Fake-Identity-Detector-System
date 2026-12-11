@@ -164,9 +164,33 @@ def _resize_to_min_width(
     return gray
 
 
-def preprocess_for_ocr(image: np.ndarray, *, apply_threshold: bool = True) -> np.ndarray:
-    """Normalize grayscale contrast (CLAHE), denoise with bilateral filter, and binarize for OCR."""
+def normalize_illumination_and_glare(gray: np.ndarray) -> np.ndarray:
+    """Suppress specular glare hotspots and uneven camera shadows via morphological division."""
+    bg_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (35, 35))
+    background = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, bg_kernel)
+    background = np.maximum(background, 1).astype(np.uint8)
+    illumination_norm = cv2.divide(gray, background, scale=255)
+
+    # Inpaint small specular glare hotspots (>= 252) using neighboring stroke context
+    glare_mask = (gray >= 252).astype(np.uint8) * 255
+    glare_ratio = float(np.count_nonzero(glare_mask)) / float(gray.size or 1)
+    if 0.0 < glare_ratio < 0.15:
+        median_fill = cv2.medianBlur(illumination_norm, 7)
+        illumination_norm = np.where(glare_mask > 0, median_fill, illumination_norm)
+
+    return illumination_norm
+
+
+def preprocess_for_ocr(
+    image: np.ndarray,
+    *,
+    apply_threshold: bool = True,
+    apply_glare_reduction: bool = True,
+) -> np.ndarray:
+    """Normalize illumination/glare, contrast (CLAHE), denoise, and binarize for OCR."""
     gray = _ensure_grayscale(image)
+    if apply_glare_reduction:
+        gray = normalize_illumination_and_glare(gray)
 
     # Stretch dynamic range only when image is non-constant so blank inputs stay uniform
     if int(gray.max()) > int(gray.min()):
@@ -783,11 +807,71 @@ def health_check():
     }
 
 
+def _format_mrz_date_variants(yymmdd: str) -> list[str]:
+    """Build common visual date representations (YYMMDD, DD/MM/YYYY, YYYY-MM-DD) for VIZ matching."""
+    if len(yymmdd) != 6 or not yymmdd.isdigit():
+        return []
+    yy, mm, dd = yymmdd[0:2], yymmdd[2:4], yymmdd[4:6]
+    return [
+        yymmdd,
+        f"{dd}{mm}{yy}",
+        f"{dd}/{mm}/",
+        f"{dd}-{mm}-",
+        f"-{mm}-{dd}",
+        f"{dd}.{mm}.",
+    ]
+
+
+def cross_verify_mrz_with_viz(image: np.ndarray, mrz_fields: dict) -> dict:
+    """Cross-check MRZ document number and dates against upper Visual Inspection Zone OCR."""
+    h, w = image.shape[:2]
+    viz_crop = image[0 : max(1, int(h * 0.68)), 0:w]
+    viz_gray = _resize_to_min_width(_ensure_grayscale(viz_crop))
+    viz_prep = preprocess_for_ocr(viz_gray)
+    viz_text = _ocr_to_str(viz_prep, config=NON_MRZ_OCR_CONFIG).upper()
+    viz_compact = re.sub(r"[^A-Z0-9]", "", viz_text)
+
+    if not viz_compact:
+        return {
+            "viz_checked": False,
+            "document_number_matched": False,
+            "dob_matched": False,
+            "expiry_matched": False,
+            "cross_check_status": "NO VIZ TEXT",
+        }
+
+    doc_num = re.sub(r"[^A-Z0-9]", "", str(mrz_fields.get("document_number", "")).upper())
+    doc_matched = bool(doc_num) and doc_num in viz_compact
+
+    dob_variants = _format_mrz_date_variants(str(mrz_fields.get("date_of_birth", "")))
+    dob_matched = any(v in viz_text or v in viz_compact for v in dob_variants)
+
+    exp_variants = _format_mrz_date_variants(str(mrz_fields.get("expiration_date", "")))
+    exp_matched = any(v in viz_text or v in viz_compact for v in exp_variants)
+
+    matches = sum([doc_matched, dob_matched, exp_matched])
+    if matches == 3:
+        status = "MATCH"
+    elif matches >= 1:
+        status = "PARTIAL"
+    else:
+        status = "MISMATCH"
+
+    return {
+        "viz_checked": True,
+        "document_number_matched": doc_matched,
+        "dob_matched": dob_matched,
+        "expiry_matched": exp_matched,
+        "cross_check_status": status,
+    }
+
+
 @app.post("/api/v1/verify-mrz")
 async def verify_passport_mrz(
     file: UploadFile = File(...),
     flag_expired: bool = Query(default=False),
     strict_composite: bool = Query(default=False),
+    cross_check_viz: bool = Query(default=False),
 ):
     """Extract passport MRZ (with ROI deskewing), verify ICAO 9303 check digits, and run ELA."""
     contents = await file.read()
@@ -828,6 +912,11 @@ async def verify_passport_mrz(
         }
 
     parsed = parse_mrz(mrz_lines, strict_composite=strict_composite)
+    viz_cross_check = (
+        cross_verify_mrz_with_viz(image, parsed["extracted_fields"])
+        if cross_check_viz
+        else {"viz_checked": False, "cross_check_status": "SKIPPED"}
+    )
     date_val = parsed["date_validation"]
     expiry_ok = True if not flag_expired else not date_val["is_expired"]
     overall_passed = (
@@ -847,6 +936,7 @@ async def verify_passport_mrz(
         "extracted_fields": parsed["extracted_fields"],
         "mrz_validation_results": parsed["mrz_validation_results"],
         "date_validation": date_val,
+        "viz_cross_check": viz_cross_check,
         "image_quality": quality_results,
         "ela_image_forensics": ela_results,
         "overall_document_integrity": "PASS" if overall_passed else "FLAGGED",

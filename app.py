@@ -71,7 +71,7 @@ if st.button("Run Verification"):
         st.error("Please upload a document image to proceed.")
     else:
         endpoint = (
-            f"{API_BASE_URL}/api/v1/verify-mrz"
+            f"{API_BASE_URL}/api/v1/verify-mrz?cross_check_viz=true"
             if doc_mode == "Passport (MRZ)"
             else f"{API_BASE_URL}/api/v1/verify-non-mrz"
         )
@@ -114,6 +114,30 @@ if st.button("Run Verification"):
 
             m2.metric("ELA Compression Check", ela_status)
             m3.metric("Overall Status", f"{overall} (Quality: {quality_status})")
+
+            if doc_mode == "Passport (MRZ)" and api_result.get("mrz_validation_results"):
+                mrz_val = api_result["mrz_validation_results"]
+                date_val = api_result.get("date_validation", {})
+                viz_val = api_result.get("viz_cross_check", {})
+
+                w1, w2, w3 = st.columns(3)
+                country_ok = (
+                    mrz_val.get("issuing_country_valid", False)
+                    and mrz_val.get("nationality_valid", False)
+                )
+                w1.metric("ISO Country Codes", "VALID" if country_ok else "CHECK CODE")
+                w2.metric(
+                    "Expiry Status",
+                    date_val.get("date_status", "N/A"),
+                    delta=date_val.get("expiration_iso"),
+                )
+                w3.metric("VIZ Cross-Check", viz_val.get("cross_check_status", "N/A"))
+
+                for warn in date_val.get("warnings", []):
+                    st.warning(warn)
+
+            for q_warn in api_result.get("image_quality", {}).get("warnings", []):
+                st.warning(q_warn)
 
             if api_result.get("extracted_fields"):
                 st.subheader("Extracted Fields")
