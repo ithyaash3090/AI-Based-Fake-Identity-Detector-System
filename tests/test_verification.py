@@ -757,3 +757,24 @@ def test_week2_baseline_eval_cases():
     summary = baseline_eval.evaluate_week2_cases()
     assert summary["total_cases"] == 3
     assert summary["accuracy_pct"] == 100.0
+
+
+def test_image_quality_glare_and_cropped_edges():
+    normal = np.ones((600, 1000, 3), dtype=np.uint8) * 255
+    cv2.putText(normal, "NORMAL DOC", (100, 200), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 2)
+    res_normal = main.check_image_quality(normal)
+    assert res_normal["has_glare"] is False
+    assert res_normal["cropped_edges"] is False
+
+    glare_doc = np.full((600, 1000, 3), 120, dtype=np.uint8)
+    cv2.circle(glare_doc, (500, 300), 140, (255, 255, 255), -1)
+    res_glare = main.check_image_quality(glare_doc)
+    assert res_glare["has_glare"] is True
+    assert any("glare" in w.lower() for w in res_glare["warnings"])
+
+    clipped_doc = np.ones((600, 1000, 3), dtype=np.uint8) * 255
+    clipped_doc[:4, :] = 0
+    clipped_doc[:, :4] = 0
+    res_clipped = main.check_image_quality(clipped_doc)
+    assert res_clipped["cropped_edges"] is True
+    assert any("clipped" in w.lower() for w in res_clipped["warnings"])

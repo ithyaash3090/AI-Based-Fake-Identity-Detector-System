@@ -9,20 +9,28 @@ A local verification tool for checking passports (MRZ) and non-MRZ identity docu
 
 ## Current Features
 
-- **MRZ Passport Verification (`POST /api/v1/verify-mrz`)**:
-  - Extracts TD3 passport MRZ lines using Tesseract OCR.
-  - Parses document type, issuing country, surname, given names, document number, nationality, date of birth, sex, and expiration date.
-  - Validates ICAO 9303 Modulus 10 check digits (document number, DOB, expiry, personal number, and composite check digit).
+- **MRZ Passport & ID Verification (`POST /api/v1/verify-mrz`)**:
+  - Automatic MRZ ROI localization and perspective deskewing (`locate_and_deskew_mrz_roi`).
+  - Glare reduction, morphological illumination normalization, CLAHE, bilateral denoising, and adaptive thresholding (`preprocess_for_ocr`).
+  - Supports **TD1** (3x30 IDs), **TD2** (2x36 travel docs), and **TD3** (2x44 passports) with ICAO 9303 check-digit validation, OCR confusion recovery, ISO 3166-1 alpha-3 country validation, date sanity/expiry checks, and optional VIZ cross-verification (`cross_check_viz=true`).
 - **Non-MRZ Document Verification (`POST /api/v1/verify-non-mrz`)**:
-  - Runs general OCR text extraction on non-MRZ documents.
-  - Extracts candidate document numbers, dates, and text lines.
+  - Runs general OCR text extraction on non-MRZ documents and extracts candidate document numbers, dates, and text lines.
 - **Image Quality and Tampering Checks**:
-  - Evaluates image resolution and sharpness (Laplacian variance).
-  - Runs Error Level Analysis (ELA) to flag localized JPEG compression anomalies.
+  - Evaluates image resolution, sharpness (Laplacian variance), specular glare hotspots, and clipped document edges (`check_image_quality`).
+  - Runs Error Level Analysis (ELA) to flag localized JPEG compression anomalies (`analyze_error_level`).
 - **Face Comparison (Optional)**:
-  - Compares the document photo against a webcam capture or uploaded reference photo using DeepFace (ArcFace, cosine distance).
+  - Automatically crops the holder portrait from the uploaded document (`face_utils.py`) before running 1:1 DeepFace ArcFace cosine comparison against a webcam capture or uploaded reference photo.
 - **Dashboard (`app.py`)**:
-  - Streamlit interface to switch between MRZ and Non-MRZ modes, upload documents, optionally run face comparison, and inspect extracted fields.
+  - Streamlit interface for MRZ and Non-MRZ modes, surfacing country validity, expiry status, VIZ cross-check, quality warnings, cropped portrait preview, and ArcFace match results.
+
+## Officer Demo Walkthrough
+
+1. Start the FastAPI backend (`uvicorn main:app --reload --host 0.0.0.0 --port 8000`) and Streamlit UI (`streamlit run app.py`).
+2. Select **Passport (MRZ)** or **Non-MRZ Document** in the dashboard.
+3. Upload a document image (or generate synthetic samples with `python create_sample.py`).
+4. Optionally select **Webcam** or **Upload Photo** for 1:1 ArcFace face matching.
+5. Click **Run Verification** and review MRZ/ID checksums, ISO country & expiry status, image quality warnings, ELA tampering score, and face match distance.
+6. Run `python scripts/baseline_eval.py` to reproduce the benchmark numbers recorded in [docs/final_benchmark.md](docs/final_benchmark.md).
 
 ## Project Structure
 
