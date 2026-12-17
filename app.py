@@ -136,6 +136,43 @@ if st.button("Run Verification"):
                 for warn in date_val.get("warnings", []):
                     st.warning(warn)
 
+            if doc_mode != "Passport (MRZ)":
+                subtype = api_result.get(
+                    "document_subtype",
+                    api_result.get("extracted_fields", {}).get("document_subtype", "generic"),
+                )
+                ocr_conf = api_result.get("ocr_confidence")
+                non_mrz_date_val = api_result.get("date_validation", {})
+                id_valid = api_result.get("id_format_valid")
+
+                n1, n2, n3 = st.columns(3)
+                n1.metric("Document Subtype", str(subtype).replace("_", " ").title())
+                n2.metric(
+                    "OCR Confidence",
+                    f"{float(ocr_conf):.1f}%" if ocr_conf is not None else "N/A",
+                )
+                n3.metric(
+                    "ID / Date Status",
+                    non_mrz_date_val.get(
+                        "date_status",
+                        "VALID" if id_valid else ("INVALID" if id_valid is False else "N/A"),
+                    ),
+                )
+
+                if ocr_conf is not None and float(ocr_conf) < 60.0:
+                    st.warning(
+                        f"Low OCR confidence ({float(ocr_conf):.1f}% < 60.0%). "
+                        "Consider uploading a sharper, glare-free photo."
+                    )
+
+                for warn in non_mrz_date_val.get("warnings", []):
+                    st.warning(warn)
+
+                structured = api_result.get("structured_fields")
+                if structured:
+                    st.subheader("Structured Fields")
+                    st.json(structured)
+
             for q_warn in api_result.get("image_quality", {}).get("warnings", []):
                 st.warning(q_warn)
 
