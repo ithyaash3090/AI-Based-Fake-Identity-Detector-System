@@ -943,9 +943,103 @@ async def verify_passport_mrz(
     }
 
 
+def _order_quad_points(pts: np.ndarray) -> np.ndarray:
+    """Order 4 polygon points as top-left, top-right, bottom-right, bottom-left."""
+    rect = np.zeros((4, 2), dtype=np.float32)
+    s = pts.sum(axis=1)
+    rect[0] = pts[np.argmin(s)]
+    rect[2] = pts[np.argmax(s)]
+    diff = np.diff(pts, axis=1)
+    rect[1] = pts[np.argmin(diff)]
+    rect[3] = pts[np.argmax(diff)]
+    return rect
+
+
+def locate_and_deskew_document_roi(
+    image: np.ndarray,
+) -> tuple[np.ndarray, bool, float]:
+    """Detect card/document boundary via contours, perspective-warp/deskew it, or fall back."""
+    gray = _ensure_grayscale(image)
+    h, w = gray.shape
+    total_area = float(h * w)
+    if total_area <= 0:
+        return _resize_to_min_width(gray), False, 0.0
+
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blurred, 50, 150)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours = sorted(contours, key=cv2.contourArea, reverse=True)[:5]
+
+    best_cnt = None
+    for cnt in contours:
+        area_ratio = cv2.contourArea(cnt) / total_area
+        if 0.15 <= area_ratio <= 0.95:
+            best_cnt = cnt
+            break
+
+    if best_cnt is None:
+        return _resize_to_min_width(gray), False, 0.0
+
+    peri = cv2.arcLength(best_cnt, True)
+    approx = cv2.approxPolyDP(best_cnt, 0.02 * peri, True)
+
+    if len(approx) == 4:
+        ordered = _order_quad_points(approx.reshape(4, 2).astype(np.float32))
+        tl, tr, br, bl = ordered
+        width_top = float(np.linalg.norm(tr - tl))
+        width_bot = float(np.linalg.norm(br - bl))
+        max_w = max(int(width_top), int(width_bot))
+        height_left = float(np.linalg.norm(bl - tl))
+        height_right = float(np.linalg.norm(br - tr))
+        max_h = max(int(height_left), int(height_right))
+
+        if max_w >= 100 and max_h >= 60:
+            dst = np.array(
+                [[0, 0], [max_w - 1, 0], [max_w - 1, max_h - 1], [0, max_h - 1]],
+                dtype=np.float32,
+            )
+            matrix = cv2.getPerspectiveTransform(ordered, dst)
+            warped = cv2.warpPerspective(
+                gray, matrix, (max_w, max_h), flags=cv2.INTER_CUBIC
+            )
+            angle = float(np.degrees(np.arctan2(tr[1] - tl[1], tr[0] - tl[0])))
+            return _resize_to_min_width(warped), True, round(angle, 2)
+
+    (cx, cy), (rw, rh), angle = cv2.minAreaRect(best_cnt)
+    if rw < rh:
+        rw, rh = rh, rw
+        angle += 90.0
+    if angle > 45.0:
+        angle -= 90.0
+    elif angle < -45.0:
+        angle += 90.0
+
+    if abs(angle) > 0.5:
+        rot_matrix = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
+        rotated = cv2.warpAffine(
+            gray, rot_matrix, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+        )
+    else:
+        rotated = gray
+        angle = 0.0
+
+    x1 = max(0, int(cx - rw / 2))
+    y1 = max(0, int(cy - rh / 2))
+    x2 = min(w, int(cx + rw / 2))
+    y2 = min(h, int(cy + rh / 2))
+    cropped = rotated[y1:y2, x1:x2]
+    if cropped.size == 0 or cropped.shape[0] < 60 or cropped.shape[1] < 100:
+        return _resize_to_min_width(gray), False, 0.0
+
+    return _resize_to_min_width(cropped), True, round(float(angle), 2)
+
+
 @app.post("/api/v1/verify-non-mrz")
 async def verify_non_mrz_document(file: UploadFile = File(...)):
-    """Inspect a non-MRZ document (ID card, driver license, etc.) using OCR, quality checks, and ELA."""
+    """Inspect a non-MRZ document (ID card, driver license, etc.) using ROI crop, OCR, quality, and ELA."""
     contents = await file.read()
     image = _decode_image_or_400(contents)
     ela_results = analyze_error_level(contents)
@@ -953,11 +1047,19 @@ async def verify_non_mrz_document(file: UploadFile = File(...)):
 
     _require_tesseract()
 
-    gray = _resize_to_min_width(_ensure_grayscale(image))
-    preprocessed = preprocess_for_ocr(gray)
-
+    doc_gray, doc_roi_detected, deskew_angle = locate_and_deskew_document_roi(image)
+    preprocessed = preprocess_for_ocr(doc_gray)
     raw_ocr_text = _ocr_to_str(preprocessed, config=NON_MRZ_OCR_CONFIG)
     extracted = extract_non_mrz_fields(raw_ocr_text)
+
+    if extracted["line_count"] == 0 and doc_roi_detected:
+        full_gray = _resize_to_min_width(_ensure_grayscale(image))
+        fallback_text = _ocr_to_str(
+            preprocess_for_ocr(full_gray), config=NON_MRZ_OCR_CONFIG
+        )
+        fallback_extracted = extract_non_mrz_fields(fallback_text)
+        if fallback_extracted["line_count"] > 0:
+            extracted = fallback_extracted
 
     has_text = extracted["line_count"] > 0
     overall_passed = has_text and not ela_results["ela_tamper_detected"]
@@ -965,6 +1067,8 @@ async def verify_non_mrz_document(file: UploadFile = File(...)):
     return {
         "success": has_text,
         "document_mode": "non_mrz",
+        "document_roi_detected": doc_roi_detected,
+        "deskew_angle_deg": deskew_angle,
         "extracted_fields": extracted,
         "image_quality": quality_results,
         "ela_image_forensics": ela_results,

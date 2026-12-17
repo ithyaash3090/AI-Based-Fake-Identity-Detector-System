@@ -757,3 +757,45 @@ def test_week2_baseline_eval_cases():
     summary = baseline_eval.evaluate_week2_cases()
     assert summary["total_cases"] == 3
     assert summary["accuracy_pct"] == 100.0
+
+
+def test_document_roi_detection_on_tilted_card_and_fallback():
+    scene = np.full((700, 1000, 3), 40, dtype=np.uint8)
+    card = np.ones((300, 500, 3), dtype=np.uint8) * 240
+    cv2.putText(card, "NATIONAL ID", (40, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 2)
+    scene[200:500, 250:750] = card
+    rot = cv2.getRotationMatrix2D((500, 350), 7.0, 1.0)
+    tilted_scene = cv2.warpAffine(scene, rot, (1000, 700), borderValue=(40, 40, 40))
+
+    roi, detected, angle = main.locate_and_deskew_document_roi(tilted_scene)
+    assert detected is True
+    assert roi.shape[1] >= main.OCR_TARGET_MIN_WIDTH
+    assert abs(angle) > 0.0
+
+    blank = np.ones((600, 1000, 3), dtype=np.uint8) * 255
+    fallback_roi, detected_blank, angle_blank = main.locate_and_deskew_document_roi(blank)
+    assert detected_blank is False
+    assert angle_blank == 0.0
+    assert fallback_roi.shape[1] >= main.OCR_TARGET_MIN_WIDTH
+
+
+def test_verify_non_mrz_returns_roi_metadata_and_fallback():
+    scene = np.full((700, 1000, 3), 40, dtype=np.uint8)
+    scene[180:520, 200:800] = 245
+    scene_bytes = cv2.imencode(".png", scene)[1].tobytes()
+
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string",
+        side_effect=["", "NATIONAL IDENTITY CARD\nID NUMBER: ID98765432"],
+    ) as mock_ocr:
+        res = client.post(
+            "/api/v1/verify-non-mrz",
+            files={"file": ("card.png", scene_bytes, "image/png")},
+        )
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["document_roi_detected"] is True
+    assert "deskew_angle_deg" in body
+    assert mock_ocr.call_count == 2
+    assert body["success"] is True
