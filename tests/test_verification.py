@@ -757,3 +757,83 @@ def test_week2_baseline_eval_cases():
     summary = baseline_eval.evaluate_week2_cases()
     assert summary["total_cases"] == 3
     assert summary["accuracy_pct"] == 100.0
+
+
+def test_non_mrz_subtype_classification():
+    import non_mrz_pipeline
+
+    id_res = non_mrz_pipeline.classify_non_mrz_document("NATIONAL IDENTITY CARD\nID NUMBER: ID123456")
+    assert id_res["document_subtype"] == "National ID"
+    assert id_res["classification_confidence"] >= 0.7
+
+    dl_res = non_mrz_pipeline.classify_non_mrz_document("DRIVING LICENCE\nDL NO: DL998877\nCLASS: B")
+    assert dl_res["document_subtype"] == "Driver License"
+
+    visa_res = non_mrz_pipeline.classify_non_mrz_document("VISA TYPE: TOURIST\nNUMBER OF ENTRIES: MULTIPLE")
+    assert visa_res["document_subtype"] == "Visa"
+
+    gen_res = non_mrz_pipeline.classify_non_mrz_document("SOME RANDOM TEXT")
+    assert gen_res["document_subtype"] == "Generic Document"
+
+
+def test_non_mrz_structured_extraction_and_date_validation():
+    from datetime import date
+    import non_mrz_pipeline
+
+    sample = (
+        "NATIONAL IDENTITY CARD\n"
+        "NAME: DEMO USER\n"
+        "ID NUMBER: ID98765432\n"
+        "DOB: 01/01/1990\n"
+        "ISSUE DATE: 15/01/2020\n"
+        "EXPIRY: 15/01/2030\n"
+    )
+    fields = non_mrz_pipeline.extract_structured_non_mrz_fields(sample)
+    assert fields["full_name"] == "DEMO USER"
+    assert fields["document_number"] == "ID98765432"
+    assert fields["date_of_birth"] == "01/01/1990"
+    assert fields["issue_date"] == "15/01/2020"
+    assert fields["expiration_date"] == "15/01/2030"
+
+    ref = date(2026, 12, 11)
+    dval = non_mrz_pipeline.validate_non_mrz_dates(fields, reference_date=ref)
+    assert dval["dob_iso"] == "1990-01-01"
+    assert dval["issue_date_iso"] == "2020-01-15"
+    assert dval["expiration_iso"] == "2030-01-15"
+    assert dval["date_status"] == "VALID"
+    assert dval["is_expired"] is False
+
+    expired_fields = dict(fields, expiration_date="01/01/2022")
+    dval_exp = non_mrz_pipeline.validate_non_mrz_dates(expired_fields, reference_date=ref)
+    assert dval_exp["is_expired"] is True
+    assert dval_exp["date_status"] == "EXPIRED"
+
+
+def test_non_mrz_ocr_confidence_and_endpoint():
+    import non_mrz_pipeline
+
+    img = np.ones((200, 400), dtype=np.uint8) * 255
+    fake_dict = {"text": ["NATIONAL", "ID", " ", "12345"], "conf": [92, 85, -1, 45]}
+    with patch("non_mrz_pipeline.pytesseract.image_to_data", return_value=fake_dict):
+        conf = non_mrz_pipeline.compute_ocr_confidence(img, config="--psm 6")
+    assert conf["available"] is True
+    assert conf["word_count"] == 3
+    assert conf["mean_confidence"] == 74.0
+    assert conf["low_confidence"] is False
+
+    png_bytes = _make_png_bytes(1000, 700)
+    mock_ocr = "DRIVER LICENSE\nNAME: ALEX DOE\nDL NO: DL554433\nDOB: 10/05/1992\nEXPIRY: 10/05/2020"
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string", return_value=mock_ocr
+    ), patch("non_mrz_pipeline.pytesseract.image_to_data", return_value=fake_dict):
+        res = client.post(
+            "/api/v1/verify-non-mrz?flag_expired=true",
+            files={"file": ("dl.png", png_bytes, "image/png")},
+        )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["document_subtype"] == "Driver License"
+    assert body["structured_fields"]["document_number"] == "DL554433"
+    assert body["date_validation"]["is_expired"] is True
+    assert body["ocr_confidence"]["mean_confidence"] == 74.0
+    assert body["overall_document_integrity"] == "FLAGGED"
