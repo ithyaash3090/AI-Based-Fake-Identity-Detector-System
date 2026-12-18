@@ -759,6 +759,14 @@ def test_week2_baseline_eval_cases():
     assert summary["accuracy_pct"] == 100.0
 
 
+def test_non_mrz_baseline_eval_cases():
+    summary = baseline_eval.evaluate_non_mrz_cases()
+    assert summary["total_cases"] == 3
+    assert summary["subtype_accuracy_pct"] == 100.0
+    assert summary["id_extraction_accuracy_pct"] == 100.0
+    assert summary["date_extraction_accuracy_pct"] == 100.0
+
+
 def test_validate_non_mrz_id_numbers_by_subtype():
     nat_res = main.validate_non_mrz_id_numbers(["ID98765432"], subtype="national_id")
     assert nat_res["id_format_valid"] is True
