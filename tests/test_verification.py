@@ -759,6 +759,40 @@ def test_week2_baseline_eval_cases():
     assert summary["accuracy_pct"] == 100.0
 
 
+def test_validate_non_mrz_id_numbers_by_subtype():
+    nat_res = main.validate_non_mrz_id_numbers(["ID98765432"], subtype="national_id")
+    assert nat_res["id_format_valid"] is True
+    assert nat_res["matched_patterns"][0]["subtype"] == "national_id"
+
+    dl_res = main.validate_non_mrz_id_numbers(["KA0120200012345"], subtype="driver_license")
+    assert dl_res["id_format_valid"] is True
+    assert dl_res["matched_patterns"][0]["subtype"] == "driver_license"
+
+    visa_res = main.validate_non_mrz_id_numbers(["V12345678"], subtype="visa")
+    assert visa_res["id_format_valid"] is True
+    assert visa_res["matched_patterns"][0]["subtype"] == "visa"
+
+    bad_res = main.validate_non_mrz_id_numbers(["NOTANID", "123"], subtype="national_id")
+    assert bad_res["id_format_valid"] is False
+    assert bad_res["matched_patterns"] == []
+
+
+def test_verify_non_mrz_reports_id_format_valid():
+    png_bytes = _make_png_bytes(1000, 700)
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string",
+        return_value="DRIVER LICENSE\nDL NO: KA0120200012345",
+    ):
+        res = client.post(
+            "/api/v1/verify-non-mrz?document_subtype=driver_license",
+            files={"file": ("dl.png", png_bytes, "image/png")},
+        )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["id_format_valid"] is True
+    assert body["id_validation"]["matched_patterns"][0]["subtype"] == "driver_license"
+
+
 def test_document_roi_detection_on_tilted_card_and_fallback():
     scene = np.full((700, 1000, 3), 40, dtype=np.uint8)
     card = np.ones((300, 500, 3), dtype=np.uint8) * 240

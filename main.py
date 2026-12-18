@@ -704,6 +704,60 @@ def check_image_quality(image: np.ndarray) -> dict:
     }
 
 
+ID_NUMBER_PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
+    "national_id": [
+        ("alpha2_digits", re.compile(r"^[A-Z]{2}\d{6,10}$")),
+        ("digits_12", re.compile(r"^\d{12}$")),
+        ("alpha1_digits", re.compile(r"^[A-Z]\d{7,9}$")),
+    ],
+    "driver_license": [
+        ("state_dl", re.compile(r"^[A-Z]{2}\d{2}[A-Z0-9]{6,12}$")),
+        ("alpha_digits_dl", re.compile(r"^[A-Z]{1,3}\d{6,12}$")),
+    ],
+    "visa": [
+        ("visa_alnum", re.compile(r"^[A-Z]{1,2}\d{7,8}$")),
+        ("visa_numeric", re.compile(r"^\d{8,9}$")),
+    ],
+    "generic": [
+        ("alnum_with_digit", re.compile(r"^(?=.*\d)[A-Z0-9]{6,16}$")),
+    ],
+}
+
+
+def validate_non_mrz_id_numbers(
+    candidate_ids: list[str], subtype: str = "auto"
+) -> dict:
+    """Validate extracted non-MRZ ID numbers against modular regex patterns per subtype."""
+    normalized_subtype = subtype.strip().lower() if subtype else "auto"
+    if normalized_subtype == "auto":
+        subtypes_to_check = ["national_id", "driver_license", "visa"]
+    elif normalized_subtype in ID_NUMBER_PATTERNS:
+        subtypes_to_check = [normalized_subtype]
+    else:
+        subtypes_to_check = ["generic"]
+
+    matched_patterns: list[dict[str, str]] = []
+    for raw_id in candidate_ids:
+        cleaned = re.sub(r"[\s-]+", "", raw_id.upper())
+        for sub in subtypes_to_check:
+            for pattern_name, pattern in ID_NUMBER_PATTERNS[sub]:
+                if pattern.match(cleaned):
+                    matched_patterns.append(
+                        {
+                            "id_number": raw_id,
+                            "subtype": sub,
+                            "pattern_name": pattern_name,
+                        }
+                    )
+                    break
+
+    return {
+        "id_format_valid": len(matched_patterns) > 0,
+        "matched_patterns": matched_patterns,
+        "checked_candidates": len(candidate_ids),
+    }
+
+
 def extract_non_mrz_fields(raw_text: str) -> dict:
     """Extract basic structured candidates (dates, ID numbers, lines) from non-MRZ OCR text."""
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
@@ -1062,10 +1116,11 @@ def locate_and_deskew_document_roi(
 @app.post("/api/v1/verify-non-mrz")
 async def verify_non_mrz_document(
     file: UploadFile = File(...),
+    document_subtype: str = Query(default="auto"),
     flag_expired: bool = Query(default=False),
     include_ela_heatmap: bool = Query(default=False),
 ):
-    """Inspect a non-MRZ document (ID card, driver license, visa) with ROI crop, classification, OCR, and forensics."""
+    """Inspect a non-MRZ document (ID card, driver license, visa) with ROI crop, classification, ID validation, OCR, and forensics."""
     contents = await file.read()
     image = _decode_image_or_400(contents)
     ela_results = analyze_error_level(contents, include_heatmap=include_ela_heatmap)
@@ -1091,6 +1146,10 @@ async def verify_non_mrz_document(
         fallback_extracted = extract_non_mrz_fields(fallback_text)
         if fallback_extracted["line_count"] > 0:
             extracted = fallback_extracted
+
+    id_validation = validate_non_mrz_id_numbers(
+        extracted["candidate_id_numbers"], subtype=document_subtype
+    )
 
     has_text = extracted["line_count"] > 0
     expiry_ok = True if not flag_expired else not date_val["is_expired"]
@@ -1126,6 +1185,8 @@ async def verify_non_mrz_document(
         "deskew_angle_deg": deskew_angle,
         "document_subtype": classification["document_subtype"],
         "classification_confidence": classification["classification_confidence"],
+        "id_format_valid": id_validation["id_format_valid"],
+        "id_validation": id_validation,
         "extracted_fields": extracted,
         "structured_fields": structured,
         "date_validation": date_val,
