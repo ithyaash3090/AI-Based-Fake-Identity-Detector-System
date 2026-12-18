@@ -765,3 +765,241 @@ def test_non_mrz_baseline_eval_cases():
     assert summary["subtype_accuracy_pct"] == 100.0
     assert summary["id_extraction_accuracy_pct"] == 100.0
     assert summary["date_extraction_accuracy_pct"] == 100.0
+
+
+def test_validate_non_mrz_id_numbers_by_subtype():
+    nat_res = main.validate_non_mrz_id_numbers(["ID98765432"], subtype="national_id")
+    assert nat_res["id_format_valid"] is True
+    assert nat_res["matched_patterns"][0]["subtype"] == "national_id"
+
+    dl_res = main.validate_non_mrz_id_numbers(["KA0120200012345"], subtype="driver_license")
+    assert dl_res["id_format_valid"] is True
+    assert dl_res["matched_patterns"][0]["subtype"] == "driver_license"
+
+    visa_res = main.validate_non_mrz_id_numbers(["V12345678"], subtype="visa")
+    assert visa_res["id_format_valid"] is True
+    assert visa_res["matched_patterns"][0]["subtype"] == "visa"
+
+    bad_res = main.validate_non_mrz_id_numbers(["NOTANID", "123"], subtype="national_id")
+    assert bad_res["id_format_valid"] is False
+    assert bad_res["matched_patterns"] == []
+
+
+def test_verify_non_mrz_reports_id_format_valid():
+    png_bytes = _make_png_bytes(1000, 700)
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string",
+        return_value="DRIVER LICENSE\nDL NO: KA0120200012345",
+    ):
+        res = client.post(
+            "/api/v1/verify-non-mrz?document_subtype=driver_license",
+            files={"file": ("dl.png", png_bytes, "image/png")},
+        )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["id_format_valid"] is True
+    assert body["id_validation"]["matched_patterns"][0]["subtype"] == "driver_license"
+
+
+def test_document_roi_detection_on_tilted_card_and_fallback():
+    scene = np.full((700, 1000, 3), 40, dtype=np.uint8)
+    card = np.ones((300, 500, 3), dtype=np.uint8) * 240
+    cv2.putText(card, "NATIONAL ID", (40, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 2)
+    scene[200:500, 250:750] = card
+    rot = cv2.getRotationMatrix2D((500, 350), 7.0, 1.0)
+    tilted_scene = cv2.warpAffine(scene, rot, (1000, 700), borderValue=(40, 40, 40))
+
+    roi, detected, angle = main.locate_and_deskew_document_roi(tilted_scene)
+    assert detected is True
+    assert roi.shape[1] >= main.OCR_TARGET_MIN_WIDTH
+    assert abs(angle) > 0.0
+
+    blank = np.ones((600, 1000, 3), dtype=np.uint8) * 255
+    fallback_roi, detected_blank, angle_blank = main.locate_and_deskew_document_roi(blank)
+    assert detected_blank is False
+    assert angle_blank == 0.0
+    assert fallback_roi.shape[1] >= main.OCR_TARGET_MIN_WIDTH
+
+
+def test_verify_non_mrz_returns_roi_metadata_and_fallback():
+    scene = np.full((700, 1000, 3), 40, dtype=np.uint8)
+    scene[180:520, 200:800] = 245
+    scene_bytes = cv2.imencode(".png", scene)[1].tobytes()
+
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string",
+        side_effect=["", "NATIONAL IDENTITY CARD\nID NUMBER: ID98765432"],
+    ) as mock_ocr:
+        res = client.post(
+            "/api/v1/verify-non-mrz",
+            files={"file": ("card.png", scene_bytes, "image/png")},
+        )
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["document_roi_detected"] is True
+    assert "deskew_angle_deg" in body
+    assert mock_ocr.call_count == 2
+    assert body["success"] is True
+
+
+def test_ela_heatmap_and_metadata_editor_detection():
+    import base64
+    from PIL import PngImagePlugin
+    import forensics
+
+    png_bytes = _make_png_bytes(800, 500)
+    ela_res = forensics.analyze_error_level_with_heatmap(png_bytes, include_heatmap=True)
+    assert "ela_heatmap_base64" in ela_res
+    decoded = base64.b64decode(ela_res["ela_heatmap_base64"])
+    assert decoded[:4] == b"\x89PNG"
+
+    clean_meta = forensics.inspect_image_metadata(png_bytes)
+    assert clean_meta["editor_detected"] is False
+    assert clean_meta["metadata_status"] == "CLEAN"
+
+    # Embed a Photoshop Software tag into a PNG and verify detection
+    img = Image.new("RGB", (200, 120), color=(255, 255, 255))
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Software", "Adobe Photoshop CC 2024")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", pnginfo=info)
+    edited_meta = forensics.inspect_image_metadata(buf.getvalue())
+    assert edited_meta["editor_detected"] is True
+    assert edited_meta["metadata_status"] == "SUSPICIOUS METADATA"
+    assert "photoshop" in edited_meta["matched_editors"]
+
+
+def test_face_liveness_check():
+    # Sharp textured face-like image should pass liveness
+    live_img = np.full((200, 200, 3), 140, dtype=np.uint8)
+    rng = np.random.default_rng(42)
+    noise = rng.integers(-25, 25, size=(200, 200, 3))
+    live_img = np.clip(live_img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+    cv2.circle(live_img, (100, 100), 60, (40, 40, 40), 2)
+    live_res = face_utils.check_face_liveness(live_img)
+    assert live_res["liveness_passed"] is True
+    assert live_res["liveness_status"] == "PASS"
+
+    # Flat uniform image should fail liveness as suspect spoof
+    flat_img = np.full((200, 200, 3), 180, dtype=np.uint8)
+    spoof_res = face_utils.check_face_liveness(flat_img)
+    assert spoof_res["liveness_passed"] is False
+    assert spoof_res["liveness_status"] == "SUSPECT SPOOF"
+
+
+def test_sqlite_audit_log_and_history_endpoint(tmp_path, monkeypatch):
+    import audit_log
+
+    db_file = tmp_path / "test_audit.db"
+    monkeypatch.setenv("DOCGUARD_AUDIT_DB", str(db_file))
+
+    png_bytes = _make_png_bytes(1000, 700)
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string",
+        return_value="NATIONAL ID\nID NUMBER: ID98765432",
+    ):
+        res = client.post(
+            "/api/v1/verify-non-mrz?include_ela_heatmap=true",
+            files={"file": ("id.png", png_bytes, "image/png")},
+        )
+    assert res.status_code == 200
+    assert "ela_heatmap_base64" in res.json()["ela_image_forensics"]
+    assert res.json()["metadata_forensics"]["metadata_status"] == "CLEAN"
+
+    hist = client.get("/api/v1/history?limit=10")
+    assert hist.status_code == 200
+    entries = hist.json()["entries"]
+    assert len(entries) >= 1
+    assert entries[0]["document_mode"] == "non_mrz"
+    assert entries[0]["overall_status"] == "PASS"
+    assert len(audit_log.fetch_verification_history(db_path=db_file)) >= 1
+
+
+def test_docker_files_present_and_configured():
+    root = Path(__file__).resolve().parent.parent
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "tesseract-ocr" in dockerfile
+    assert "uvicorn main:app" in compose
+    assert "streamlit run app.py" in compose
+
+
+def test_non_mrz_subtype_classification():
+    import non_mrz_pipeline
+
+    id_res = non_mrz_pipeline.classify_non_mrz_document("NATIONAL IDENTITY CARD\nID NUMBER: ID123456")
+    assert id_res["document_subtype"] == "National ID"
+    assert id_res["classification_confidence"] >= 0.7
+
+    dl_res = non_mrz_pipeline.classify_non_mrz_document("DRIVING LICENCE\nDL NO: DL998877\nCLASS: B")
+    assert dl_res["document_subtype"] == "Driver License"
+
+    visa_res = non_mrz_pipeline.classify_non_mrz_document("VISA TYPE: TOURIST\nNUMBER OF ENTRIES: MULTIPLE")
+    assert visa_res["document_subtype"] == "Visa"
+
+    gen_res = non_mrz_pipeline.classify_non_mrz_document("SOME RANDOM TEXT")
+    assert gen_res["document_subtype"] == "Generic Document"
+
+
+def test_non_mrz_structured_extraction_and_date_validation():
+    from datetime import date
+    import non_mrz_pipeline
+
+    sample = (
+        "NATIONAL IDENTITY CARD\n"
+        "NAME: DEMO USER\n"
+        "ID NUMBER: ID98765432\n"
+        "DOB: 01/01/1990\n"
+        "ISSUE DATE: 15/01/2020\n"
+        "EXPIRY: 15/01/2030\n"
+    )
+    fields = non_mrz_pipeline.extract_structured_non_mrz_fields(sample)
+    assert fields["full_name"] == "DEMO USER"
+    assert fields["document_number"] == "ID98765432"
+    assert fields["date_of_birth"] == "01/01/1990"
+    assert fields["issue_date"] == "15/01/2020"
+    assert fields["expiration_date"] == "15/01/2030"
+
+    ref = date(2026, 12, 11)
+    dval = non_mrz_pipeline.validate_non_mrz_dates(fields, reference_date=ref)
+    assert dval["dob_iso"] == "1990-01-01"
+    assert dval["issue_date_iso"] == "2020-01-15"
+    assert dval["expiration_iso"] == "2030-01-15"
+    assert dval["date_status"] == "VALID"
+    assert dval["is_expired"] is False
+
+    expired_fields = dict(fields, expiration_date="01/01/2022")
+    dval_exp = non_mrz_pipeline.validate_non_mrz_dates(expired_fields, reference_date=ref)
+    assert dval_exp["is_expired"] is True
+    assert dval_exp["date_status"] == "EXPIRED"
+
+
+def test_non_mrz_ocr_confidence_and_endpoint():
+    import non_mrz_pipeline
+
+    img = np.ones((200, 400), dtype=np.uint8) * 255
+    fake_dict = {"text": ["NATIONAL", "ID", " ", "12345"], "conf": [92, 85, -1, 45]}
+    with patch("non_mrz_pipeline.pytesseract.image_to_data", return_value=fake_dict):
+        conf = non_mrz_pipeline.compute_ocr_confidence(img, config="--psm 6")
+    assert conf["available"] is True
+    assert conf["word_count"] == 3
+    assert conf["mean_confidence"] == 74.0
+    assert conf["low_confidence"] is False
+
+    png_bytes = _make_png_bytes(1000, 700)
+    mock_ocr = "DRIVER LICENSE\nNAME: ALEX DOE\nDL NO: DL554433\nDOB: 10/05/1992\nEXPIRY: 10/05/2020"
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string", return_value=mock_ocr
+    ), patch("non_mrz_pipeline.pytesseract.image_to_data", return_value=fake_dict):
+        res = client.post(
+            "/api/v1/verify-non-mrz?flag_expired=true",
+            files={"file": ("dl.png", png_bytes, "image/png")},
+        )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["document_subtype"] == "Driver License"
+    assert body["structured_fields"]["document_number"] == "DL554433"
+    assert body["date_validation"]["is_expired"] is True
+    assert body["ocr_confidence"]["mean_confidence"] == 74.0
+    assert body["overall_document_integrity"] == "FLAGGED"

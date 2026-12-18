@@ -140,13 +140,51 @@ def crop_document_face(image_bgr: np.ndarray) -> dict:
     }
 
 
+def check_face_liveness(face_bgr: np.ndarray) -> dict:
+    """Lightweight offline liveness heuristic using sharpness and micro-texture variance."""
+    if face_bgr is None or face_bgr.size == 0:
+        return {
+            "liveness_passed": False,
+            "liveness_score": 0.0,
+            "liveness_status": "SUSPECT SPOOF",
+            "reason": "Empty face image provided.",
+        }
+
+    gray = cv2.cvtColor(face_bgr, cv2.COLOR_BGR2GRAY)
+    resized = cv2.resize(gray, (160, 160))
+    lap_var = float(cv2.Laplacian(resized, cv2.CV_64F).var())
+
+    # High-pass micro-texture energy helps separate flat/blurry screen replays from live captures
+    blur_low = cv2.GaussianBlur(resized, (5, 5), 0)
+    high_freq_std = float(np.std(resized.astype(np.float32) - blur_low.astype(np.float32)))
+
+    # Normalize combined score into [0, 1]
+    sharp_norm = min(1.0, lap_var / 120.0)
+    texture_norm = min(1.0, high_freq_std / 12.0)
+    liveness_score = round(0.55 * sharp_norm + 0.45 * texture_norm, 3)
+
+    liveness_passed = lap_var >= 25.0 and high_freq_std >= 2.5
+    reason = (
+        "Live facial texture and sharpness within expected range."
+        if liveness_passed
+        else "Low micro-texture or sharpness; possible printed photo or screen replay."
+    )
+    return {
+        "liveness_passed": liveness_passed,
+        "liveness_score": liveness_score,
+        "liveness_status": "PASS" if liveness_passed else "SUSPECT SPOOF",
+        "reason": reason,
+    }
+
+
 def compare_document_face(
     doc_bgr: np.ndarray,
     cam_bgr: np.ndarray,
     verify_fn: Optional[Callable[..., dict]] = None,
     threshold: float = 0.65,
 ) -> dict:
-    """Crop the document portrait first, then compare it against the reference photo via ArcFace."""
+    """Crop the document portrait first, check liveness, then compare via ArcFace."""
+    liveness = check_face_liveness(cam_bgr)
     crop_result = crop_document_face(doc_bgr)
     if not crop_result["face_found"] or crop_result["cropped_face"] is None:
         return {
@@ -157,6 +195,7 @@ def compare_document_face(
             "cropped_face": None,
             "bbox": None,
             "padded_bbox": None,
+            "liveness": liveness,
             "message": crop_result["message"],
         }
 
@@ -189,6 +228,7 @@ def compare_document_face(
         "cropped_face": crop_result["cropped_face"],
         "bbox": crop_result["bbox"],
         "padded_bbox": crop_result["padded_bbox"],
+        "liveness": liveness,
         "message": (
             f"Face match confirmed (cosine distance: {distance})"
             if matched
