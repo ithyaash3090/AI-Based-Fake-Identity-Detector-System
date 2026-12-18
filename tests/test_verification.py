@@ -759,6 +759,88 @@ def test_week2_baseline_eval_cases():
     assert summary["accuracy_pct"] == 100.0
 
 
+def test_ela_heatmap_and_metadata_editor_detection():
+    import base64
+    from PIL import PngImagePlugin
+    import forensics
+
+    png_bytes = _make_png_bytes(800, 500)
+    ela_res = forensics.analyze_error_level_with_heatmap(png_bytes, include_heatmap=True)
+    assert "ela_heatmap_base64" in ela_res
+    decoded = base64.b64decode(ela_res["ela_heatmap_base64"])
+    assert decoded[:4] == b"\x89PNG"
+
+    clean_meta = forensics.inspect_image_metadata(png_bytes)
+    assert clean_meta["editor_detected"] is False
+    assert clean_meta["metadata_status"] == "CLEAN"
+
+    # Embed a Photoshop Software tag into a PNG and verify detection
+    img = Image.new("RGB", (200, 120), color=(255, 255, 255))
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Software", "Adobe Photoshop CC 2024")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", pnginfo=info)
+    edited_meta = forensics.inspect_image_metadata(buf.getvalue())
+    assert edited_meta["editor_detected"] is True
+    assert edited_meta["metadata_status"] == "SUSPICIOUS METADATA"
+    assert "photoshop" in edited_meta["matched_editors"]
+
+
+def test_face_liveness_check():
+    # Sharp textured face-like image should pass liveness
+    live_img = np.full((200, 200, 3), 140, dtype=np.uint8)
+    rng = np.random.default_rng(42)
+    noise = rng.integers(-25, 25, size=(200, 200, 3))
+    live_img = np.clip(live_img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+    cv2.circle(live_img, (100, 100), 60, (40, 40, 40), 2)
+    live_res = face_utils.check_face_liveness(live_img)
+    assert live_res["liveness_passed"] is True
+    assert live_res["liveness_status"] == "PASS"
+
+    # Flat uniform image should fail liveness as suspect spoof
+    flat_img = np.full((200, 200, 3), 180, dtype=np.uint8)
+    spoof_res = face_utils.check_face_liveness(flat_img)
+    assert spoof_res["liveness_passed"] is False
+    assert spoof_res["liveness_status"] == "SUSPECT SPOOF"
+
+
+def test_sqlite_audit_log_and_history_endpoint(tmp_path, monkeypatch):
+    import audit_log
+
+    db_file = tmp_path / "test_audit.db"
+    monkeypatch.setenv("DOCGUARD_AUDIT_DB", str(db_file))
+
+    png_bytes = _make_png_bytes(1000, 700)
+    with patch.object(main, "TESSERACT_PATH", "mocked-tesseract"), patch(
+        "main.pytesseract.image_to_string",
+        return_value="NATIONAL ID\nID NUMBER: ID98765432",
+    ):
+        res = client.post(
+            "/api/v1/verify-non-mrz?include_ela_heatmap=true",
+            files={"file": ("id.png", png_bytes, "image/png")},
+        )
+    assert res.status_code == 200
+    assert "ela_heatmap_base64" in res.json()["ela_image_forensics"]
+    assert res.json()["metadata_forensics"]["metadata_status"] == "CLEAN"
+
+    hist = client.get("/api/v1/history?limit=10")
+    assert hist.status_code == 200
+    entries = hist.json()["entries"]
+    assert len(entries) >= 1
+    assert entries[0]["document_mode"] == "non_mrz"
+    assert entries[0]["overall_status"] == "PASS"
+    assert len(audit_log.fetch_verification_history(db_path=db_file)) >= 1
+
+
+def test_docker_files_present_and_configured():
+    root = Path(__file__).resolve().parent.parent
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "tesseract-ocr" in dockerfile
+    assert "uvicorn main:app" in compose
+    assert "streamlit run app.py" in compose
+
+
 def test_non_mrz_subtype_classification():
     import non_mrz_pipeline
 
