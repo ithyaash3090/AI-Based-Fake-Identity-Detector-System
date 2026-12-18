@@ -13,6 +13,12 @@ from PIL import Image, ImageChops, ImageEnhance
 from audit_log import fetch_verification_history, record_verification
 from forensics import analyze_error_level_with_heatmap, inspect_image_metadata
 from mrz_validation import validate_mrz_country_code, validate_mrz_dates
+from non_mrz_pipeline import (
+    classify_non_mrz_document,
+    compute_ocr_confidence,
+    extract_structured_non_mrz_fields,
+    validate_non_mrz_dates,
+)
 
 # Tuned Tesseract OCR defaults for ICAO 9303 MRZ recognition (Issue #16):
 # PSM 6 assumes a uniform block of text (2-3 MRZ lines) with OEM 3 LSTM+Legacy.
@@ -962,9 +968,10 @@ async def verify_passport_mrz(
 @app.post("/api/v1/verify-non-mrz")
 async def verify_non_mrz_document(
     file: UploadFile = File(...),
+    flag_expired: bool = Query(default=False),
     include_ela_heatmap: bool = Query(default=False),
 ):
-    """Inspect a non-MRZ document (ID card, driver license, etc.) using OCR, quality checks, and forensics."""
+    """Inspect a non-MRZ document (ID card, driver license, visa) with classification, OCR, and forensics."""
     contents = await file.read()
     image = _decode_image_or_400(contents)
     ela_results = analyze_error_level(contents, include_heatmap=include_ela_heatmap)
@@ -978,12 +985,19 @@ async def verify_non_mrz_document(
 
     raw_ocr_text = _ocr_to_str(preprocessed, config=NON_MRZ_OCR_CONFIG)
     extracted = extract_non_mrz_fields(raw_ocr_text)
+    classification = classify_non_mrz_document(raw_ocr_text)
+    structured = extract_structured_non_mrz_fields(raw_ocr_text)
+    date_val = validate_non_mrz_dates(structured)
+    ocr_conf = compute_ocr_confidence(preprocessed, config=NON_MRZ_OCR_CONFIG)
 
     has_text = extracted["line_count"] > 0
+    expiry_ok = True if not flag_expired else not date_val["is_expired"]
     overall_passed = (
         has_text
         and not ela_results["ela_tamper_detected"]
         and not metadata_results["editor_detected"]
+        and date_val["dates_valid"]
+        and expiry_ok
     )
     integrity_status = "PASS" if overall_passed else "FLAGGED"
 
@@ -994,8 +1008,10 @@ async def verify_non_mrz_document(
             overall_status=integrity_status,
             summary={
                 "line_count": extracted["line_count"],
+                "document_subtype": classification["document_subtype"],
                 "ela_status": ela_results["ela_status"],
                 "metadata_status": metadata_results["metadata_status"],
+                "date_status": date_val["date_status"],
             },
         )
     except Exception:
@@ -1004,7 +1020,12 @@ async def verify_non_mrz_document(
     return {
         "success": has_text,
         "document_mode": "non_mrz",
+        "document_subtype": classification["document_subtype"],
+        "classification_confidence": classification["classification_confidence"],
         "extracted_fields": extracted,
+        "structured_fields": structured,
+        "date_validation": date_val,
+        "ocr_confidence": ocr_conf,
         "image_quality": quality_results,
         "ela_image_forensics": ela_results,
         "metadata_forensics": metadata_results,
