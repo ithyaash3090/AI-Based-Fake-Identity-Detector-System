@@ -682,6 +682,18 @@ def check_image_quality(image: np.ndarray) -> dict:
     low_resolution = width < MIN_DOC_WIDTH or height < MIN_DOC_HEIGHT
     is_blurry = blur_score < BLUR_VARIANCE_THRESHOLD
 
+    glare_ratio = float(np.count_nonzero(gray >= 248)) / float(gray.size)
+    has_glare = float(np.median(gray)) < 235.0 and glare_ratio > 0.03
+
+    border_strips = [
+        norm_gray[:4, :],
+        norm_gray[-4:, :],
+        norm_gray[:, :4],
+        norm_gray[:, -4:],
+    ]
+    clipped_sides = sum(1 for strip in border_strips if float(np.mean(strip < 80)) > 0.12)
+    cropped_edges = clipped_sides >= 2
+
     warnings = []
     if low_resolution:
         warnings.append(
@@ -691,6 +703,14 @@ def check_image_quality(image: np.ndarray) -> dict:
         warnings.append(
             f"Image appears blurry (sharpness {blur_score:.1f} < {BLUR_VARIANCE_THRESHOLD})."
         )
+    if has_glare:
+        warnings.append(
+            f"Specular glare detected ({glare_ratio * 100:.1f}% hotspot area); recapture without flash."
+        )
+    if cropped_edges:
+        warnings.append(
+            "Document edges appear clipped; ensure all four corners are visible."
+        )
 
     return {
         "width": int(width),
@@ -699,8 +719,13 @@ def check_image_quality(image: np.ndarray) -> dict:
         "blur_threshold": BLUR_VARIANCE_THRESHOLD,
         "low_resolution": low_resolution,
         "is_blurry": is_blurry,
+        "glare_ratio": round(glare_ratio, 4),
+        "has_glare": has_glare,
+        "cropped_edges": cropped_edges,
         "warnings": warnings,
-        "quality_status": "PASS" if not (low_resolution or is_blurry) else "LOW QUALITY",
+        "quality_status": "PASS"
+        if not (low_resolution or is_blurry or has_glare or cropped_edges)
+        else "LOW QUALITY",
     }
 
 
