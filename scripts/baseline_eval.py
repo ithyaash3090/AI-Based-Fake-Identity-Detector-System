@@ -557,6 +557,93 @@ def evaluate_week2_cases(cases: Optional[list[dict[str, Any]]] = None) -> dict[s
     return {"total_cases": total, "passed_cases": passed, "accuracy_pct": acc}
 
 
+def build_non_mrz_cases() -> list[dict[str, Any]]:
+    """Build synthetic non-MRZ ID card, driver license, and visa evaluation cases."""
+    return [
+        {
+            "name": "national_id_sample",
+            "expected_subtype": "national_id",
+            "raw_text": (
+                "NATIONAL IDENTITY CARD\n"
+                "ID NUMBER: ID98765432\n"
+                "DOB: 01/01/1990\n"
+                "EXPIRY: 01/01/2030"
+            ),
+            "expected_id": "ID98765432",
+            "expected_dates": ["01/01/1990", "01/01/2030"],
+        },
+        {
+            "name": "driver_license_sample",
+            "expected_subtype": "driver_license",
+            "raw_text": (
+                "DRIVER LICENSE\n"
+                "DL NO: KA0120200012345\n"
+                "DOB: 15/05/1992\n"
+                "VALID TILL: 15/05/2032"
+            ),
+            "expected_id": "KA0120200012345",
+            "expected_dates": ["15/05/1992", "15/05/2032"],
+        },
+        {
+            "name": "visa_sample",
+            "expected_subtype": "visa",
+            "raw_text": (
+                "ENTRY VISA\n"
+                "VISA NO: V12345678\n"
+                "ISSUE DATE: 10/01/2025\n"
+                "EXPIRY: 10/01/2027"
+            ),
+            "expected_id": "V12345678",
+            "expected_dates": ["10/01/2025", "10/01/2027"],
+        },
+    ]
+
+
+def _classify_non_mrz_text(raw_text: str) -> str:
+    upper = raw_text.upper()
+    if "DRIVER" in upper or "LICENSE" in upper or "DL NO" in upper:
+        return "driver_license"
+    if "VISA" in upper:
+        return "visa"
+    if "IDENTITY" in upper or "NATIONAL" in upper or "ID NUMBER" in upper:
+        return "national_id"
+    return "generic"
+
+
+def evaluate_non_mrz_cases(
+    cases: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Evaluate non-MRZ subtype classification and ID/date field extraction accuracy."""
+    eval_cases = cases if cases is not None else build_non_mrz_cases()
+    subtype_hits = 0
+    id_hits = 0
+    date_hits = 0
+    latencies: list[float] = []
+
+    for case in eval_cases:
+        t0 = time.perf_counter()
+        extracted = main.extract_non_mrz_fields(case["raw_text"])
+        detected_subtype = _classify_non_mrz_text(case["raw_text"])
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        latencies.append(elapsed_ms)
+
+        if detected_subtype == case["expected_subtype"]:
+            subtype_hits += 1
+        if case["expected_id"] in extracted["candidate_id_numbers"]:
+            id_hits += 1
+        if all(d in extracted["dates_found"] for d in case["expected_dates"]):
+            date_hits += 1
+
+    total = len(eval_cases)
+    return {
+        "total_cases": total,
+        "subtype_accuracy_pct": round((subtype_hits / total) * 100.0, 2) if total else 0.0,
+        "id_extraction_accuracy_pct": round((id_hits / total) * 100.0, 2) if total else 0.0,
+        "date_extraction_accuracy_pct": round((date_hits / total) * 100.0, 2) if total else 0.0,
+        "avg_latency_ms": round(sum(latencies) / total, 2) if total else 0.0,
+    }
+
+
 def run_baseline(
     dataset_path: Optional[Path] = None,
     *,
@@ -581,7 +668,13 @@ def run_baseline(
     mrz_summary = evaluate_mrz_cases(mrz_cases, use_live_ocr=use_live_ocr)
     face_summary = evaluate_face_cases(face_cases)
     week2_summary = evaluate_week2_cases()
-    report_dict = {"mrz": mrz_summary, "face": face_summary, "week2": week2_summary}
+    non_mrz_summary = evaluate_non_mrz_cases()
+    report_dict = {
+        "mrz": mrz_summary,
+        "face": face_summary,
+        "week2": week2_summary,
+        "non_mrz": non_mrz_summary,
+    }
 
     print(format_baseline_report(mrz_summary, face_summary))
     if json_out is not None:

@@ -10,7 +10,15 @@ import pytesseract
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from PIL import Image, ImageChops, ImageEnhance
 
+from audit_log import fetch_verification_history, record_verification
+from forensics import analyze_error_level_with_heatmap, inspect_image_metadata
 from mrz_validation import validate_mrz_country_code, validate_mrz_dates
+from non_mrz_pipeline import (
+    classify_non_mrz_document,
+    compute_ocr_confidence,
+    extract_structured_non_mrz_fields,
+    validate_non_mrz_dates,
+)
 
 # Tuned Tesseract OCR defaults for ICAO 9303 MRZ recognition (Issue #16):
 # PSM 6 assumes a uniform block of text (2-3 MRZ lines) with OEM 3 LSTM+Legacy.
@@ -645,36 +653,18 @@ def parse_mrz(mrz_lines: list[str], *, strict_composite: bool = False) -> dict:
     return parse_td3_mrz(mrz_lines, strict_composite=strict_composite)
 
 
-def analyze_error_level(image_bytes: bytes, quality: int = 95) -> dict:
+def analyze_error_level(
+    image_bytes: bytes,
+    quality: int = 95,
+    *,
+    include_heatmap: bool = False,
+) -> dict:
     """Run Error Level Analysis (ELA) to detect localized JPEG recompression anomalies."""
-    original = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-
-    buffer = io.BytesIO()
-    original.save(buffer, "JPEG", quality=quality)
-    buffer.seek(0)
-    resaved = Image.open(buffer)
-
-    ela_image = ImageChops.difference(original, resaved)
-    extrema = ela_image.getextrema()
-    max_diff = max(ex[1] if isinstance(ex, tuple) else ex for ex in extrema) or 1
-
-    scale = 255.0 / max_diff
-    ela_image = ImageEnhance.Brightness(ela_image).enhance(scale)
-
-    ela_np = np.array(ela_image)
-    mean_ela_score = float(np.mean(ela_np))
-    max_ela_score = float(np.max(ela_np))
-    std_ela_score = float(np.std(ela_np))
-
-    is_tampered = mean_ela_score > 35.0 or std_ela_score > 40.0
-
-    return {
-        "mean_error_score": round(mean_ela_score, 2),
-        "max_error_score": round(max_ela_score, 2),
-        "variance_score": round(std_ela_score, 2),
-        "ela_tamper_detected": is_tampered,
-        "ela_status": "POSSIBLE ALTERATION" if is_tampered else "NORMAL",
-    }
+    return analyze_error_level_with_heatmap(
+        image_bytes,
+        quality=quality,
+        include_heatmap=include_heatmap,
+    )
 
 
 def check_image_quality(image: np.ndarray) -> dict:
@@ -736,6 +726,60 @@ def check_image_quality(image: np.ndarray) -> dict:
         "quality_status": "PASS"
         if not (low_resolution or is_blurry or has_glare or cropped_edges)
         else "LOW QUALITY",
+    }
+
+
+ID_NUMBER_PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
+    "national_id": [
+        ("alpha2_digits", re.compile(r"^[A-Z]{2}\d{6,10}$")),
+        ("digits_12", re.compile(r"^\d{12}$")),
+        ("alpha1_digits", re.compile(r"^[A-Z]\d{7,9}$")),
+    ],
+    "driver_license": [
+        ("state_dl", re.compile(r"^[A-Z]{2}\d{2}[A-Z0-9]{6,12}$")),
+        ("alpha_digits_dl", re.compile(r"^[A-Z]{1,3}\d{6,12}$")),
+    ],
+    "visa": [
+        ("visa_alnum", re.compile(r"^[A-Z]{1,2}\d{7,8}$")),
+        ("visa_numeric", re.compile(r"^\d{8,9}$")),
+    ],
+    "generic": [
+        ("alnum_with_digit", re.compile(r"^(?=.*\d)[A-Z0-9]{6,16}$")),
+    ],
+}
+
+
+def validate_non_mrz_id_numbers(
+    candidate_ids: list[str], subtype: str = "auto"
+) -> dict:
+    """Validate extracted non-MRZ ID numbers against modular regex patterns per subtype."""
+    normalized_subtype = subtype.strip().lower() if subtype else "auto"
+    if normalized_subtype == "auto":
+        subtypes_to_check = ["national_id", "driver_license", "visa"]
+    elif normalized_subtype in ID_NUMBER_PATTERNS:
+        subtypes_to_check = [normalized_subtype]
+    else:
+        subtypes_to_check = ["generic"]
+
+    matched_patterns: list[dict[str, str]] = []
+    for raw_id in candidate_ids:
+        cleaned = re.sub(r"[\s-]+", "", raw_id.upper())
+        for sub in subtypes_to_check:
+            for pattern_name, pattern in ID_NUMBER_PATTERNS[sub]:
+                if pattern.match(cleaned):
+                    matched_patterns.append(
+                        {
+                            "id_number": raw_id,
+                            "subtype": sub,
+                            "pattern_name": pattern_name,
+                        }
+                    )
+                    break
+
+    return {
+        "id_format_valid": len(matched_patterns) > 0,
+        "matched_patterns": matched_patterns,
+        "checked_candidates": len(candidate_ids),
     }
 
 
@@ -897,11 +941,13 @@ async def verify_passport_mrz(
     flag_expired: bool = Query(default=False),
     strict_composite: bool = Query(default=False),
     cross_check_viz: bool = Query(default=False),
+    include_ela_heatmap: bool = Query(default=False),
 ):
-    """Extract passport MRZ (with ROI deskewing), verify ICAO 9303 check digits, and run ELA."""
+    """Extract passport MRZ (with ROI deskewing), verify ICAO 9303 check digits, and run forensics."""
     contents = await file.read()
     image = _decode_image_or_400(contents)
-    ela_results = analyze_error_level(contents)
+    ela_results = analyze_error_level(contents, include_heatmap=include_ela_heatmap)
+    metadata_results = inspect_image_metadata(contents)
     quality_results = check_image_quality(image)
 
     _require_tesseract()
@@ -925,7 +971,7 @@ async def verify_passport_mrz(
             mrz_lines = fallback_lines
 
     if len(mrz_lines) < 2:
-        return {
+        fail_payload = {
             "success": False,
             "document_mode": "mrz",
             "message": "MRZ lines could not be extracted from the image.",
@@ -933,8 +979,19 @@ async def verify_passport_mrz(
             "deskew_angle_deg": deskew_angle,
             "image_quality": quality_results,
             "ela_image_forensics": ela_results,
+            "metadata_forensics": metadata_results,
             "raw_text_detected": raw_ocr_text,
         }
+        try:
+            record_verification(
+                document_mode="mrz",
+                image_bytes=contents,
+                overall_status="EXTRACTION_FAILED",
+                summary={"message": fail_payload["message"]},
+            )
+        except Exception:
+            pass
+        return fail_payload
 
     parsed = parse_mrz(mrz_lines, strict_composite=strict_composite)
     viz_cross_check = (
@@ -947,9 +1004,27 @@ async def verify_passport_mrz(
     overall_passed = (
         parsed["mrz_passed"]
         and not ela_results["ela_tamper_detected"]
+        and not metadata_results["editor_detected"]
         and date_val["dates_syntactically_valid"]
         and expiry_ok
     )
+    integrity_status = "PASS" if overall_passed else "FLAGGED"
+
+    try:
+        record_verification(
+            document_mode="mrz",
+            image_bytes=contents,
+            overall_status=integrity_status,
+            mrz_format=parsed["mrz_format"],
+            summary={
+                "mrz_checksum_status": parsed["mrz_validation_results"]["mrz_checksum_status"],
+                "ela_status": ela_results["ela_status"],
+                "metadata_status": metadata_results["metadata_status"],
+                "date_status": date_val["date_status"],
+            },
+        )
+    except Exception:
+        pass
 
     return {
         "success": True,
@@ -964,34 +1039,192 @@ async def verify_passport_mrz(
         "viz_cross_check": viz_cross_check,
         "image_quality": quality_results,
         "ela_image_forensics": ela_results,
-        "overall_document_integrity": "PASS" if overall_passed else "FLAGGED",
+        "metadata_forensics": metadata_results,
+        "overall_document_integrity": integrity_status,
     }
 
 
+def _order_quad_points(pts: np.ndarray) -> np.ndarray:
+    """Order 4 polygon points as top-left, top-right, bottom-right, bottom-left."""
+    rect = np.zeros((4, 2), dtype=np.float32)
+    s = pts.sum(axis=1)
+    rect[0] = pts[np.argmin(s)]
+    rect[2] = pts[np.argmax(s)]
+    diff = np.diff(pts, axis=1)
+    rect[1] = pts[np.argmin(diff)]
+    rect[3] = pts[np.argmax(diff)]
+    return rect
+
+
+def locate_and_deskew_document_roi(
+    image: np.ndarray,
+) -> tuple[np.ndarray, bool, float]:
+    """Detect card/document boundary via contours, perspective-warp/deskew it, or fall back."""
+    gray = _ensure_grayscale(image)
+    h, w = gray.shape
+    total_area = float(h * w)
+    if total_area <= 0:
+        return _resize_to_min_width(gray), False, 0.0
+
+    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blurred, 50, 150)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours = sorted(contours, key=cv2.contourArea, reverse=True)[:5]
+
+    best_cnt = None
+    for cnt in contours:
+        area_ratio = cv2.contourArea(cnt) / total_area
+        if 0.15 <= area_ratio <= 0.95:
+            best_cnt = cnt
+            break
+
+    if best_cnt is None:
+        return _resize_to_min_width(gray), False, 0.0
+
+    peri = cv2.arcLength(best_cnt, True)
+    approx = cv2.approxPolyDP(best_cnt, 0.02 * peri, True)
+
+    if len(approx) == 4:
+        ordered = _order_quad_points(approx.reshape(4, 2).astype(np.float32))
+        tl, tr, br, bl = ordered
+        width_top = float(np.linalg.norm(tr - tl))
+        width_bot = float(np.linalg.norm(br - bl))
+        max_w = max(int(width_top), int(width_bot))
+        height_left = float(np.linalg.norm(bl - tl))
+        height_right = float(np.linalg.norm(br - tr))
+        max_h = max(int(height_left), int(height_right))
+
+        if max_w >= 100 and max_h >= 60:
+            dst = np.array(
+                [[0, 0], [max_w - 1, 0], [max_w - 1, max_h - 1], [0, max_h - 1]],
+                dtype=np.float32,
+            )
+            matrix = cv2.getPerspectiveTransform(ordered, dst)
+            warped = cv2.warpPerspective(
+                gray, matrix, (max_w, max_h), flags=cv2.INTER_CUBIC
+            )
+            angle = float(np.degrees(np.arctan2(tr[1] - tl[1], tr[0] - tl[0])))
+            return _resize_to_min_width(warped), True, round(angle, 2)
+
+    (cx, cy), (rw, rh), angle = cv2.minAreaRect(best_cnt)
+    if rw < rh:
+        rw, rh = rh, rw
+        angle += 90.0
+    if angle > 45.0:
+        angle -= 90.0
+    elif angle < -45.0:
+        angle += 90.0
+
+    if abs(angle) > 0.5:
+        rot_matrix = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
+        rotated = cv2.warpAffine(
+            gray, rot_matrix, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+        )
+    else:
+        rotated = gray
+        angle = 0.0
+
+    x1 = max(0, int(cx - rw / 2))
+    y1 = max(0, int(cy - rh / 2))
+    x2 = min(w, int(cx + rw / 2))
+    y2 = min(h, int(cy + rh / 2))
+    cropped = rotated[y1:y2, x1:x2]
+    if cropped.size == 0 or cropped.shape[0] < 60 or cropped.shape[1] < 100:
+        return _resize_to_min_width(gray), False, 0.0
+
+    return _resize_to_min_width(cropped), True, round(float(angle), 2)
+
+
 @app.post("/api/v1/verify-non-mrz")
-async def verify_non_mrz_document(file: UploadFile = File(...)):
-    """Inspect a non-MRZ document (ID card, driver license, etc.) using OCR, quality checks, and ELA."""
+async def verify_non_mrz_document(
+    file: UploadFile = File(...),
+    document_subtype: str = Query(default="auto"),
+    flag_expired: bool = Query(default=False),
+    include_ela_heatmap: bool = Query(default=False),
+):
+    """Inspect a non-MRZ document (ID card, driver license, visa) with ROI crop, classification, ID validation, OCR, and forensics."""
     contents = await file.read()
     image = _decode_image_or_400(contents)
-    ela_results = analyze_error_level(contents)
+    ela_results = analyze_error_level(contents, include_heatmap=include_ela_heatmap)
+    metadata_results = inspect_image_metadata(contents)
     quality_results = check_image_quality(image)
 
     _require_tesseract()
 
-    gray = _resize_to_min_width(_ensure_grayscale(image))
-    preprocessed = preprocess_for_ocr(gray)
-
+    doc_gray, doc_roi_detected, deskew_angle = locate_and_deskew_document_roi(image)
+    preprocessed = preprocess_for_ocr(doc_gray)
     raw_ocr_text = _ocr_to_str(preprocessed, config=NON_MRZ_OCR_CONFIG)
     extracted = extract_non_mrz_fields(raw_ocr_text)
+    classification = classify_non_mrz_document(raw_ocr_text)
+    structured = extract_structured_non_mrz_fields(raw_ocr_text)
+    date_val = validate_non_mrz_dates(structured)
+    ocr_conf = compute_ocr_confidence(preprocessed, config=NON_MRZ_OCR_CONFIG)
+
+    if extracted["line_count"] == 0 and doc_roi_detected:
+        full_gray = _resize_to_min_width(_ensure_grayscale(image))
+        fallback_text = _ocr_to_str(
+            preprocess_for_ocr(full_gray), config=NON_MRZ_OCR_CONFIG
+        )
+        fallback_extracted = extract_non_mrz_fields(fallback_text)
+        if fallback_extracted["line_count"] > 0:
+            extracted = fallback_extracted
+
+    id_validation = validate_non_mrz_id_numbers(
+        extracted["candidate_id_numbers"], subtype=document_subtype
+    )
 
     has_text = extracted["line_count"] > 0
-    overall_passed = has_text and not ela_results["ela_tamper_detected"]
+    expiry_ok = True if not flag_expired else not date_val["is_expired"]
+    overall_passed = (
+        has_text
+        and not ela_results["ela_tamper_detected"]
+        and not metadata_results["editor_detected"]
+        and date_val["dates_valid"]
+        and expiry_ok
+    )
+    integrity_status = "PASS" if overall_passed else "FLAGGED"
+
+    try:
+        record_verification(
+            document_mode="non_mrz",
+            image_bytes=contents,
+            overall_status=integrity_status,
+            summary={
+                "line_count": extracted["line_count"],
+                "document_subtype": classification["document_subtype"],
+                "ela_status": ela_results["ela_status"],
+                "metadata_status": metadata_results["metadata_status"],
+                "date_status": date_val["date_status"],
+            },
+        )
+    except Exception:
+        pass
 
     return {
         "success": has_text,
         "document_mode": "non_mrz",
+        "document_roi_detected": doc_roi_detected,
+        "deskew_angle_deg": deskew_angle,
+        "document_subtype": classification["document_subtype"],
+        "classification_confidence": classification["classification_confidence"],
+        "id_format_valid": id_validation["id_format_valid"],
+        "id_validation": id_validation,
         "extracted_fields": extracted,
+        "structured_fields": structured,
+        "date_validation": date_val,
+        "ocr_confidence": ocr_conf,
         "image_quality": quality_results,
         "ela_image_forensics": ela_results,
-        "overall_document_integrity": "PASS" if overall_passed else "FLAGGED",
+        "metadata_forensics": metadata_results,
+        "overall_document_integrity": integrity_status,
     }
+
+
+@app.get("/api/v1/history")
+def get_verification_history(limit: int = Query(default=50, ge=1, le=500)):
+    """Return recent verification audit log entries from the local SQLite database."""
+    entries = fetch_verification_history(limit=limit)
+    return {"count": len(entries), "entries": entries}

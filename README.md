@@ -79,6 +79,14 @@ streamlit run app.py
 
 Open `http://localhost:8501` in your browser.
 
+## Running with Docker (Offline Container Bundle)
+
+Build and start both the FastAPI backend (`8000`) and Streamlit frontend (`8501`) with Tesseract OCR pre-installed:
+
+```powershell
+docker compose up --build
+```
+
 ## Running Tests
 
 ```powershell
